@@ -22,6 +22,7 @@ print(df[df['unit_price'] <= 0].shape[0])
 
 print("===== Total Sales =====")
 df['total_sales'] = df['quantity'] * df['unit_price']
+print(df['total_sales'].sum())
 
 print("===== Created New Columns =====")
 print(df[['order_id', 'quantity', 'unit_price', 'total_sales']].head())

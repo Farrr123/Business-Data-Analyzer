@@ -292,13 +292,18 @@ def test_financial_kpis_sheet_with_cost_and_growth(
     fin_sheet = workbook["Financial KPIs"]
     metrics = {
         fin_sheet.cell(row=r, column=1).value: fin_sheet.cell(row=r, column=2).value
-        for r in range(2, 11)
+        for r in range(2, 17)
     }
 
     assert metrics["Total Revenue (EGP)"] == pytest.approx(7500.0)
-    assert metrics["Total Cost (EGP)"] == pytest.approx(5400.0)
-    assert metrics["Net Profit (EGP)"] == pytest.approx(2100.0)
-    assert metrics["Profit Margin (%)"] == pytest.approx(2100.0 / 7500.0)
+    assert metrics["Known Revenue (EGP)"] == pytest.approx(7500.0)
+    assert metrics["Known Cost (EGP)"] == pytest.approx(5400.0)
+    assert metrics["Known Profit (EGP)"] == pytest.approx(2100.0)
+    assert metrics["Known Profit Margin (%)"] == pytest.approx(2100.0 / 7500.0)
+    assert metrics["Record Coverage (%)"] == pytest.approx(1.0)
+    assert metrics["Revenue Coverage (%)"] == pytest.approx(1.0)
+    assert metrics["Missing Cost Records"] == 0
+    assert metrics["Invalid Cost Records"] == 0
     assert metrics["Overall Revenue Growth (%)"] == pytest.approx(1.0)
     assert metrics["Overall Profit Growth (%)"] == pytest.approx(1.0)
 
@@ -322,13 +327,79 @@ def test_financial_kpis_sheet_without_cost_shows_na(exported_file):
 
     metrics = {
         fin_sheet.cell(row=r, column=1).value: fin_sheet.cell(row=r, column=2).value
-        for r in range(2, 11)
+        for r in range(2, 17)
     }
 
     assert metrics["Total Revenue (EGP)"] == pytest.approx(3100.0)
-    assert metrics["Total Cost (EGP)"] == "N/A"
-    assert metrics["Net Profit (EGP)"] == "N/A"
-    assert metrics["Profit Margin (%)"] == "N/A"
+    assert metrics["Known Revenue (EGP)"] == "N/A"
+    assert metrics["Known Cost (EGP)"] == "N/A"
+    assert metrics["Known Profit (EGP)"] == "N/A"
+    assert metrics["Known Profit Margin (%)"] == "N/A"
     assert metrics["Overall Revenue Growth (%)"] == "N/A"
 
     workbook.close()
+
+
+def test_financial_kpis_sheet_partial_and_all_missing_costs(tmp_path):
+    import pandas as pd
+
+    partial_df = pd.DataFrame({
+        "order_id": [1, 2, 3],
+        "product": ["Laptop", "Laptop", "Keyboard"],
+        "region": ["Cairo", "Giza", "Aswan"],
+        "payment_method": ["Cash", "Card", "Cash"],
+        "quantity": [1, 1, 1],
+        "unit_price": [1000, 1000, 500],
+        "unit_cost": [800, None, -10],
+    })
+    partial_results = analyze_sales(partial_df)
+    partial_file = tmp_path / "partial_report.xlsx"
+    export_to_excel(partial_results, partial_file)
+
+    wb = load_workbook(partial_file)
+    fin_sheet = wb["Financial KPIs"]
+    metrics = {
+        fin_sheet.cell(row=r, column=1).value: fin_sheet.cell(row=r, column=2).value
+        for r in range(2, 17)
+    }
+
+    assert metrics["Total Revenue (EGP)"] == pytest.approx(2500.0)
+    assert metrics["Known Revenue (EGP)"] == pytest.approx(1000.0)
+    assert metrics["Known Cost (EGP)"] == pytest.approx(800.0)
+    assert metrics["Known Profit (EGP)"] == pytest.approx(200.0)
+    assert metrics["Known Profit Margin (%)"] == pytest.approx(0.20)
+    assert metrics["Record Coverage (%)"] == pytest.approx(1.0 / 3.0)
+    assert metrics["Revenue Coverage (%)"] == pytest.approx(1000.0 / 2500.0)
+    assert metrics["Missing Cost Records"] == 1
+    assert metrics["Invalid Cost Records"] == 1
+    assert "partial" in str(metrics["Cost Data Warning"]).lower()
+
+    # Check Keyboard row in Product Profitability has N/A for cost/profit/margin
+    keyboard_row = None
+    for r in range(1, fin_sheet.max_row + 1):
+        if fin_sheet.cell(row=r, column=1).value == "Keyboard":
+            keyboard_row = [
+                fin_sheet.cell(row=r, column=c).value for c in range(1, 9)
+            ]
+    assert keyboard_row is not None
+    assert keyboard_row[3] == "N/A"  # Known Cost
+    assert keyboard_row[4] == "N/A"  # Known Profit
+    assert keyboard_row[5] == "N/A"  # Known Profit Margin
+    wb.close()
+
+    all_missing_df = partial_df.copy()
+    all_missing_df["unit_cost"] = [None, None, None]
+    all_missing_file = tmp_path / "all_missing_report.xlsx"
+    export_to_excel(analyze_sales(all_missing_df), all_missing_file)
+
+    wb2 = load_workbook(all_missing_file)
+    fin_sheet2 = wb2["Financial KPIs"]
+    metrics2 = {
+        fin_sheet2.cell(row=r, column=1).value: fin_sheet2.cell(row=r, column=2).value
+        for r in range(2, 17)
+    }
+    assert metrics2["Known Cost (EGP)"] == "N/A"
+    assert metrics2["Known Profit (EGP)"] == "N/A"
+    assert metrics2["Known Profit Margin (%)"] == "N/A"
+    assert "missing" in str(metrics2["Cost Data Warning"]).lower()
+    wb2.close()

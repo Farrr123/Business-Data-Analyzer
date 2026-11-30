@@ -127,54 +127,209 @@ def compute_descriptive_stats(
     }
 
 
+def classify_cost_values(
+    values: np.ndarray | pd.Series | list,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Classify raw cost entries into missing, invalid, valid, and valid-zero masks.
+
+    - Missing: None, NaN, pd.NA, or blank/whitespace-only string.
+    - Invalid: non-missing entries that are non-numeric, non-finite (+/-inf), or < 0.
+    - Valid: finite numeric entries >= 0.0 (valid zero 0.0 is preserved).
+
+    Missing and invalid entries are returned as np.nan (never 0.0).
+    """
+    series = pd.Series(values)
+    blank_mask = series.map(
+        lambda value: isinstance(value, str) and not value.strip()
+    )
+    missing_mask = (series.isna() | blank_mask).to_numpy(dtype=bool)
+
+    numeric = pd.to_numeric(
+        series.mask(missing_mask),
+        errors="coerce",
+    ).astype("float64")
+    arr = numeric.to_numpy(copy=True)
+
+    bad_numeric = ~np.isfinite(arr) | (arr < 0.0)
+    invalid_mask = ~missing_mask & bad_numeric
+    valid_mask = ~missing_mask & ~invalid_mask
+    valid_zero_mask = valid_mask & (arr == 0.0)
+
+    arr[~valid_mask] = np.nan
+    return arr, missing_mask, invalid_mask, valid_mask, valid_zero_mask
+
+
 def compute_financial_kpis(
     quantity: np.ndarray | pd.Series | list[float],
     unit_price: np.ndarray | pd.Series | list[float],
     *,
-    unit_cost: np.ndarray | pd.Series | list[float] | None = None,
-    total_cost: np.ndarray | pd.Series | list[float] | None = None,
+    unit_cost: np.ndarray | pd.Series | list | None = None,
+    total_cost: np.ndarray | pd.Series | list | None = None,
     order_count: int | None = None,
+    invalid_cost_mask: np.ndarray | list[bool] | None = None,
 ) -> dict:
-    """Compute core business financial KPIs using vectorized NumPy operations."""
+    """
+    Compute core business financial KPIs using vectorized NumPy operations.
+
+    When cost data is provided, cost, profit, and profit margin are calculated
+    strictly on records with valid known costs (>= 0 and finite). Missing or
+    invalid costs are never treated as zero, and Known Profit Margin is always
+    computed as Known Profit / Known Revenue (never Known Profit / Total Revenue).
+    """
     qty_arr = np.asarray(quantity, dtype=np.float64)
     revenue_arr = compute_revenue_array(qty_arr, unit_price)
-    cost_arr = compute_cost_array(
-        qty_arr,
-        unit_cost=unit_cost,
-        total_cost=total_cost,
-    )
 
-    total_revenue = float(np.nansum(revenue_arr)) if revenue_arr.size else 0.0
+    valid_rev_mask = np.isfinite(revenue_arr)
+    total_records = int(qty_arr.size)
+    total_revenue = (
+        float(np.sum(revenue_arr[valid_rev_mask]))
+        if valid_rev_mask.any()
+        else 0.0
+    )
     total_quantity_sold = float(np.nansum(qty_arr)) if qty_arr.size else 0.0
-    total_orders = int(order_count) if order_count is not None else int(qty_arr.size)
+    total_orders = (
+        int(order_count) if order_count is not None else total_records
+    )
     average_order_value = (
         float(total_revenue / total_orders) if total_orders > 0 else 0.0
     )
 
-    if cost_arr is not None:
-        total_cost_value = float(np.nansum(cost_arr)) if cost_arr.size else 0.0
-        net_profit = float(total_revenue - total_cost_value)
-        profit_margin_pct = (
-            float((net_profit / total_revenue) * 100.0)
-            if total_revenue != 0.0
+    has_cost_column = unit_cost is not None or total_cost is not None
+
+    if not has_cost_column:
+        return {
+            "total_revenue": total_revenue,
+            "known_revenue": 0.0,
+            "total_quantity_sold": total_quantity_sold,
+            "total_orders": total_orders,
+            "total_records": total_records,
+            "average_order_value": average_order_value,
+            "has_cost_column": False,
+            "has_cost_data": False,
+            "is_partial_cost_data": False,
+            "known_cost_records": 0,
+            "missing_cost_records": 0,
+            "invalid_cost_records": 0,
+            "valid_zero_cost_records": 0,
+            "record_coverage_pct": 0.0,
+            "revenue_coverage_pct": 0.0,
+            "known_cost": None,
+            "known_profit": None,
+            "known_profit_margin_pct": None,
+            "total_cost": None,
+            "net_profit": None,
+            "profit_margin_pct": None,
+            "cost_warning": None,
+        }
+
+    raw_cost_input = unit_cost if unit_cost is not None else total_cost
+    if raw_cost_input is None:
+        raise RuntimeError("Expected unit_cost or total_cost to be provided.")
+    (
+        cleaned_raw_cost,
+        missing_mask,
+        invalid_mask,
+        valid_cost_mask,
+        valid_zero_mask,
+    ) = classify_cost_values(raw_cost_input)
+
+    if invalid_cost_mask is not None:
+        inv_override = np.asarray(invalid_cost_mask, dtype=bool)
+        if inv_override.shape == missing_mask.shape:
+            invalid_mask = invalid_mask | (missing_mask & inv_override)
+            missing_mask = missing_mask & ~invalid_mask
+
+    if unit_cost is not None:
+        cost_arr = np.where(
+            valid_cost_mask & np.isfinite(qty_arr),
+            qty_arr * cleaned_raw_cost,
+            np.nan,
+        )
+    else:
+        cost_arr = np.where(valid_cost_mask, cleaned_raw_cost, np.nan)
+
+    known_mask = valid_rev_mask & valid_cost_mask & np.isfinite(cost_arr)
+    known_cost_records = int(known_mask.sum())
+    missing_cost_records = int(missing_mask.sum())
+    invalid_cost_records = int(invalid_mask.sum())
+    valid_zero_cost_records = int((known_mask & valid_zero_mask).sum())
+
+    known_revenue = (
+        float(np.sum(revenue_arr[known_mask]))
+        if known_cost_records > 0
+        else 0.0
+    )
+    record_coverage_pct = (
+        float((known_cost_records / total_records) * 100.0)
+        if total_records > 0
+        else 0.0
+    )
+    revenue_coverage_pct = (
+        float((known_revenue / total_revenue) * 100.0)
+        if total_revenue != 0.0
+        else 0.0
+    )
+
+    if known_cost_records == 0:
+        has_cost_data = False
+        known_cost = None
+        known_profit = None
+        known_profit_margin_pct = None
+        is_partial_cost_data = total_records > 0
+        cost_warning = (
+            "WARNING: All cost values are missing or invalid "
+            f"({missing_cost_records} missing, {invalid_cost_records} invalid "
+            f"out of {total_records} records). Profit and profit margin are "
+            "N/A and do not represent total business profit."
+            if total_records > 0
             else None
         )
-        has_cost_data = True
     else:
-        total_cost_value = None
-        net_profit = None
-        profit_margin_pct = None
-        has_cost_data = False
+        has_cost_data = True
+        known_cost = float(np.sum(cost_arr[known_mask]))
+        known_profit = float(known_revenue - known_cost)
+        known_profit_margin_pct = (
+            float((known_profit / known_revenue) * 100.0)
+            if known_revenue != 0.0
+            else None
+        )
+        is_partial_cost_data = known_cost_records < total_records
+        if is_partial_cost_data:
+            cost_warning = (
+                "WARNING: Financial results are partial — calculated only on "
+                f"records with valid known costs ({known_cost_records}/"
+                f"{total_records} records, {record_coverage_pct:.2f}% record "
+                f"coverage, {revenue_coverage_pct:.2f}% revenue coverage; "
+                f"{missing_cost_records} missing, {invalid_cost_records} "
+                "invalid) and do not represent total business profit."
+            )
+        else:
+            cost_warning = None
 
     return {
         "total_revenue": total_revenue,
+        "known_revenue": known_revenue,
         "total_quantity_sold": total_quantity_sold,
         "total_orders": total_orders,
+        "total_records": total_records,
         "average_order_value": average_order_value,
+        "has_cost_column": True,
         "has_cost_data": has_cost_data,
-        "total_cost": total_cost_value,
-        "net_profit": net_profit,
-        "profit_margin_pct": profit_margin_pct,
+        "is_partial_cost_data": is_partial_cost_data,
+        "known_cost_records": known_cost_records,
+        "missing_cost_records": missing_cost_records,
+        "invalid_cost_records": invalid_cost_records,
+        "valid_zero_cost_records": valid_zero_cost_records,
+        "record_coverage_pct": record_coverage_pct,
+        "revenue_coverage_pct": revenue_coverage_pct,
+        "known_cost": known_cost,
+        "known_profit": known_profit,
+        "known_profit_margin_pct": known_profit_margin_pct,
+        "total_cost": known_cost,
+        "net_profit": known_profit,
+        "profit_margin_pct": known_profit_margin_pct,
+        "cost_warning": cost_warning,
     }
 
 
@@ -277,7 +432,7 @@ def compute_period_growth(
 
     return {
         "frequency": freq,
-        "periods_count": int(len(summary)),
+        "periods_count": len(summary),
         "overall_revenue_growth_pct": _safe_overall_growth(revenues),
         "average_period_revenue_growth_pct": _safe_nanmean(revenue_growth),
         "overall_profit_growth_pct": overall_profit_growth,

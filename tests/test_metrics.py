@@ -77,7 +77,84 @@ def test_compute_financial_kpis_zero_revenue_margin_is_none():
     )
 
     assert kpis["total_revenue"] == 0.0
+    assert kpis["known_revenue"] == 0.0
+    assert kpis["known_profit_margin_pct"] is None
     assert kpis["profit_margin_pct"] is None
+
+
+def test_compute_financial_kpis_partial_missing_and_invalid_costs():
+    # Row 0: rev=1000, cost=800 (known) -> profit=200
+    # Row 1: rev=2000, cost=NaN (missing)
+    # Row 2: rev=1000, cost=-50 (invalid)
+    # Row 3: rev=1000, cost="bad" (invalid)
+    # Row 4: rev=1000, cost=inf (invalid)
+    # Total Revenue = 6000, Known Revenue = 1000, Known Cost = 800
+    # Known Profit = 200, Known Margin = 200/1000 = 20% (NOT 200/6000!)
+    kpis = compute_financial_kpis(
+        quantity=[1, 2, 1, 1, 1],
+        unit_price=[1000, 1000, 1000, 1000, 1000],
+        unit_cost=[800, np.nan, -50, "bad", float("inf")],
+        order_count=5,
+    )
+
+    assert kpis["has_cost_column"] is True
+    assert kpis["has_cost_data"] is True
+    assert kpis["is_partial_cost_data"] is True
+    assert kpis["total_revenue"] == pytest.approx(6000.0)
+    assert kpis["known_revenue"] == pytest.approx(1000.0)
+    assert kpis["known_cost"] == pytest.approx(800.0)
+    assert kpis["known_profit"] == pytest.approx(200.0)
+    assert kpis["known_profit_margin_pct"] == pytest.approx(20.0)
+    assert kpis["known_cost_records"] == 1
+    assert kpis["missing_cost_records"] == 1
+    assert kpis["invalid_cost_records"] == 3
+    assert kpis["record_coverage_pct"] == pytest.approx(20.0)
+    assert kpis["revenue_coverage_pct"] == pytest.approx((1000.0 / 6000.0) * 100.0)
+    assert kpis["cost_warning"] is not None
+    assert "partial" in kpis["cost_warning"].lower()
+
+
+def test_compute_financial_kpis_all_costs_missing_returns_none():
+    kpis = compute_financial_kpis(
+        quantity=[2, 3],
+        unit_price=[500, 200],
+        unit_cost=[np.nan, None],
+        order_count=2,
+    )
+
+    assert kpis["has_cost_column"] is True
+    assert kpis["has_cost_data"] is False
+    assert kpis["is_partial_cost_data"] is True
+    assert kpis["total_revenue"] == pytest.approx(1600.0)
+    assert kpis["known_revenue"] == pytest.approx(0.0)
+    assert kpis["known_cost"] is None
+    assert kpis["known_profit"] is None
+    assert kpis["known_profit_margin_pct"] is None
+    assert kpis["record_coverage_pct"] == pytest.approx(0.0)
+    assert kpis["revenue_coverage_pct"] == pytest.approx(0.0)
+    assert kpis["missing_cost_records"] == 2
+    assert kpis["invalid_cost_records"] == 0
+    assert kpis["cost_warning"] is not None
+
+
+def test_compute_financial_kpis_legitimate_zero_cost():
+    kpis = compute_financial_kpis(
+        quantity=[2, 1],
+        unit_price=[100, 300],
+        unit_cost=[0, 150],
+        order_count=2,
+    )
+
+    assert kpis["is_partial_cost_data"] is False
+    assert kpis["valid_zero_cost_records"] == 1
+    assert kpis["known_cost_records"] == 2
+    assert kpis["known_revenue"] == pytest.approx(500.0)
+    assert kpis["known_cost"] == pytest.approx(150.0)
+    assert kpis["known_profit"] == pytest.approx(350.0)
+    assert kpis["known_profit_margin_pct"] == pytest.approx(70.0)
+    assert kpis["record_coverage_pct"] == pytest.approx(100.0)
+    assert kpis["revenue_coverage_pct"] == pytest.approx(100.0)
+    assert kpis["cost_warning"] is None
 
 
 def test_compute_growth_rates_array():

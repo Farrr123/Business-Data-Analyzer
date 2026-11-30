@@ -8,3 +8,8 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+
+# Generated reports and charts
+reports/exports/*.xlsx
+reports/exports/.~lock.*
+reports/charts/*.png

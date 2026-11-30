@@ -15,11 +15,30 @@ A modular Python tool for validating, cleaning, analyzing, and reporting busines
 - `src/analyzer/exporter.py`: Exports a formatted Excel workbook (`Summary` dashboard, detail tables, and `Financial KPIs` sheet) into `reports/exports/sales_report.xlsx`.
 - `main.py`: End-to-end pipeline entry point.
 
+## Sample Data Note
+
+The `unit_cost` values in `data/raw/sales_data.csv` are **synthetic sample values** provided strictly for demonstration and testing; they do not represent real accounting costs.
+
+Missing or invalid cost entries (`NaN`, non-numeric, negative, or `±inf`) are preserved as `NaN` (never treated as zero and never silently imputed or dropped), while legitimate `0` costs are kept. Profit and profit margin are computed exclusively on records with valid known costs (`Known Profit / Known Revenue`) alongside Record Coverage and Revenue Coverage metrics and partial-data warnings.
+
 ## Running
 
 ```bash
 /home/fady_hany/.venvs/business-data-analyzer/bin/python main.py
 ```
+## Generated Reports
+
+Running the pipeline generates the following outputs:
+
+- `reports/exports/sales_report.xlsx`: A formatted Excel workbook containing:
+  - `Summary`: Main dashboard and key business metrics.
+  - `By Product`: Product-level sales and profitability analysis.
+  - `By Region`: Regional sales and profitability analysis.
+  - `By Payment Method`: Payment-method breakdown.
+  - `Financial KPIs`: Financial metrics, cost coverage, and profitability.
+- `reports/charts/`: Generated PNG charts.
+
+These files are generated locally and excluded from Git. Run `main.py` to regenerate them.
 
 ## Testing
 

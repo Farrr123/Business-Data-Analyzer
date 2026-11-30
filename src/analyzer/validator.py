@@ -111,6 +111,9 @@ def validate_data(df: pd.DataFrame) -> dict:
         "invalid_quantity": 0,
         "invalid_unit_price": 0,
         "invalid_unit_cost": 0,
+        "missing_unit_cost": 0,
+        "invalid_cost": 0,
+        "missing_cost": 0,
         "invalid_dates": 0,
         "critical_issues": {
             "missing_required_columns": [],
@@ -191,13 +194,28 @@ def validate_data(df: pd.DataFrame) -> dict:
         )
 
     if "unit_cost" in df.columns:
+        report["missing_unit_cost"] = int(missing_masks["unit_cost"].sum())
         report["invalid_unit_cost"] = (
             _count_invalid_non_negative_numbers(df["unit_cost"])
         )
+        if report["missing_unit_cost"] > 0:
+            report["warnings"]["missing_unit_cost"] = (
+                report["missing_unit_cost"]
+            )
         if report["invalid_unit_cost"] > 0:
             report["warnings"]["invalid_unit_cost"] = (
                 report["invalid_unit_cost"]
             )
+
+    if "cost" in df.columns:
+        report["missing_cost"] = int(missing_masks["cost"].sum())
+        report["invalid_cost"] = (
+            _count_invalid_non_negative_numbers(df["cost"])
+        )
+        if report["missing_cost"] > 0:
+            report["warnings"]["missing_cost"] = report["missing_cost"]
+        if report["invalid_cost"] > 0:
+            report["warnings"]["invalid_cost"] = report["invalid_cost"]
 
     if "order_date" in df.columns:
         dates = pd.to_datetime(

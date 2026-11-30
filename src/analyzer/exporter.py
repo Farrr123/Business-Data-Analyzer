@@ -27,6 +27,7 @@ GREEN = "70AD47"
 PURPLE = "8064A2"
 LIGHT_BLUE = "D9EAF7"
 LIGHT_GRAY = "F2F5F9"
+WARNING_BG = "FFF2CC"
 WHITE = "FFFFFF"
 DARK = "263238"
 GRID_GRAY = "D9D9D9"
@@ -311,40 +312,117 @@ def _autosize_columns(sheet, min_width: int = 14) -> None:
 
 
 def create_financial_kpis_sheet(workbook, results):
-    """Create the Financial KPIs worksheet with costs, profit, margins, and growth."""
+    """Create the Financial KPIs worksheet with known-cost profit, coverage, and growth."""
     sheet = workbook.create_sheet("Financial KPIs")
     sheet.sheet_view.showGridLines = False
     sheet.sheet_properties.tabColor = GREEN
 
     financial_kpis = results.get("financial_kpis") or {
         "total_revenue": results.get("total_revenue", 0.0),
-        "total_cost": results.get("total_cost"),
-        "net_profit": results.get("net_profit"),
-        "profit_margin_pct": results.get("profit_margin_pct"),
+        "known_revenue": results.get("known_revenue", 0.0),
+        "known_cost": results.get("known_cost", results.get("total_cost")),
+        "known_profit": results.get("known_profit", results.get("net_profit")),
+        "known_profit_margin_pct": results.get(
+            "known_profit_margin_pct",
+            results.get("profit_margin_pct"),
+        ),
+        "record_coverage_pct": results.get("record_coverage_pct", 0.0),
+        "revenue_coverage_pct": results.get("revenue_coverage_pct", 0.0),
+        "missing_cost_records": results.get("missing_cost_records", 0),
+        "invalid_cost_records": results.get("invalid_cost_records", 0),
         "average_order_value": results.get("average_order_value"),
         "total_quantity_sold": results.get("total_quantity_sold", 0.0),
         "total_orders": results.get("total_orders", 0),
+        "has_cost_column": results.get("has_cost_column", False),
         "has_cost_data": results.get("has_cost_data", False),
+        "cost_warning": results.get("cost_warning"),
     }
     growth = results.get("growth_rates") or {}
+    has_cost_column = bool(financial_kpis.get("has_cost_column", False))
+    cost_warning = financial_kpis.get("cost_warning")
 
     # Section 1: Core Financial KPIs table (starts at row 1).
     sheet.cell(row=1, column=1, value="Metric")
     sheet.cell(row=1, column=2, value="Value")
     _style_header_row(sheet, row_index=1, col_count=2)
 
+    known_margin_pct = financial_kpis.get("known_profit_margin_pct")
+    if known_margin_pct is None:
+        known_margin_pct = financial_kpis.get("profit_margin_pct")
+
     kpi_rows = [
-        ("Total Revenue (EGP)", financial_kpis.get("total_revenue"), CURRENCY_FORMAT),
-        ("Total Cost (EGP)", financial_kpis.get("total_cost"), CURRENCY_FORMAT),
-        ("Net Profit (EGP)", financial_kpis.get("net_profit"), CURRENCY_FORMAT),
         (
-            "Profit Margin (%)",
+            "Total Revenue (EGP)",
+            financial_kpis.get("total_revenue"),
+            CURRENCY_FORMAT,
+        ),
+        (
+            "Known Revenue (EGP)",
+            financial_kpis.get("known_revenue") if has_cost_column else None,
+            CURRENCY_FORMAT,
+        ),
+        (
+            "Known Cost (EGP)",
+            financial_kpis.get("known_cost", financial_kpis.get("total_cost")),
+            CURRENCY_FORMAT,
+        ),
+        (
+            "Known Profit (EGP)",
+            financial_kpis.get(
+                "known_profit",
+                financial_kpis.get("net_profit"),
+            ),
+            CURRENCY_FORMAT,
+        ),
+        (
+            "Known Profit Margin (%)",
+            (known_margin_pct / 100.0) if known_margin_pct is not None else None,
+            PERCENT_FORMAT,
+        ),
+        (
+            "Record Coverage (%)",
             (
-                financial_kpis["profit_margin_pct"] / 100.0
-                if financial_kpis.get("profit_margin_pct") is not None
+                financial_kpis["record_coverage_pct"] / 100.0
+                if has_cost_column
+                and financial_kpis.get("record_coverage_pct") is not None
                 else None
             ),
             PERCENT_FORMAT,
+        ),
+        (
+            "Revenue Coverage (%)",
+            (
+                financial_kpis["revenue_coverage_pct"] / 100.0
+                if has_cost_column
+                and financial_kpis.get("revenue_coverage_pct") is not None
+                else None
+            ),
+            PERCENT_FORMAT,
+        ),
+        (
+            "Missing Cost Records",
+            int(financial_kpis.get("missing_cost_records", 0))
+            if has_cost_column
+            else None,
+            "#,##0",
+        ),
+        (
+            "Invalid Cost Records",
+            int(financial_kpis.get("invalid_cost_records", 0))
+            if has_cost_column
+            else None,
+            "#,##0",
+        ),
+        (
+            "Cost Data Warning",
+            cost_warning
+            if cost_warning
+            else (
+                "None (Complete cost data)"
+                if has_cost_column
+                else "No cost column provided"
+            ),
+            None,
         ),
         (
             "Average Order Value (EGP)",
@@ -401,8 +479,14 @@ def create_financial_kpis_sheet(workbook, results):
             value="N/A" if value is None else value,
         )
         val_cell.alignment = Alignment(horizontal="center", vertical="center")
-        if value is not None:
+        if value is not None and number_format is not None:
             val_cell.number_format = number_format
+
+        if label == "Cost Data Warning" and cost_warning:
+            val_cell.fill = PatternFill("solid", fgColor=WARNING_BG)
+            val_cell.font = Font(bold=True, color=DARK)
+            val_cell.alignment = Alignment(horizontal="left", vertical="center")
+
         current_row += 1
 
     # Section 2: Period-over-Period Growth Breakdown (if available).
@@ -496,22 +580,30 @@ def create_financial_kpis_sheet(workbook, results):
 
             current_row += 1
 
-    # Section 3: Product Profitability (if cost data is present).
+    # Section 3: Product Profitability (known-cost basis, if cost column exists).
     by_product = results.get("by_product")
     if (
         isinstance(by_product, pd.DataFrame)
         and not by_product.empty
-        and {"total_cost", "net_profit", "profit_margin_pct"}.issubset(
-            by_product.columns
-        )
+        and {
+            "known_revenue",
+            "known_cost",
+            "known_profit",
+            "known_profit_margin_pct",
+            "record_coverage_pct",
+            "revenue_coverage_pct",
+        }.issubset(by_product.columns)
     ):
         current_row += 1
         profit_headers = [
             "Product",
-            "Revenue (EGP)",
-            "Cost (EGP)",
-            "Net Profit (EGP)",
-            "Profit Margin (%)",
+            "Total Revenue (EGP)",
+            "Known Revenue (EGP)",
+            "Known Cost (EGP)",
+            "Known Profit (EGP)",
+            "Known Profit Margin (%)",
+            "Record Coverage (%)",
+            "Revenue Coverage (%)",
         ]
         for col_idx, header in enumerate(profit_headers, start=1):
             sheet.cell(row=current_row, column=col_idx, value=header)
@@ -531,36 +623,45 @@ def create_financial_kpis_sheet(workbook, results):
 
             for col_idx, col_key in (
                 (2, "total_revenue"),
-                (3, "total_cost"),
-                (4, "net_profit"),
+                (3, "known_revenue"),
+                (4, "known_cost"),
+                (5, "known_profit"),
             ):
+                raw_val = row_data[col_key]
                 cell = sheet.cell(
                     row=current_row,
                     column=col_idx,
-                    value=float(row_data[col_key]),
+                    value="N/A" if pd.isna(raw_val) else float(raw_val),
                 )
-                cell.number_format = CURRENCY_FORMAT
+                if not pd.isna(raw_val):
+                    cell.number_format = CURRENCY_FORMAT
                 cell.alignment = Alignment(
                     horizontal="center",
                     vertical="center",
                 )
 
-            margin_val = row_data["profit_margin_pct"]
-            margin_cell = sheet.cell(
-                row=current_row,
-                column=5,
-                value=(
-                    "N/A"
-                    if pd.isna(margin_val)
-                    else float(margin_val) / 100.0
-                ),
-            )
-            if not pd.isna(margin_val):
-                margin_cell.number_format = PERCENT_FORMAT
-            margin_cell.alignment = Alignment(
-                horizontal="center",
-                vertical="center",
-            )
+            for col_idx, col_key in (
+                (6, "known_profit_margin_pct"),
+                (7, "record_coverage_pct"),
+                (8, "revenue_coverage_pct"),
+            ):
+                pct_val = row_data[col_key]
+                pct_cell = sheet.cell(
+                    row=current_row,
+                    column=col_idx,
+                    value=(
+                        "N/A"
+                        if pd.isna(pct_val)
+                        else float(pct_val) / 100.0
+                    ),
+                )
+                if not pd.isna(pct_val):
+                    pct_cell.number_format = PERCENT_FORMAT
+                pct_cell.alignment = Alignment(
+                    horizontal="center",
+                    vertical="center",
+                )
+
             current_row += 1
 
     sheet.freeze_panes = "A2"

@@ -207,4 +207,23 @@ def test_detect_invalid_unit_cost():
     report = validate_data(df)
 
     assert report["invalid_unit_cost"] == 3
+    assert report["missing_unit_cost"] == 0
     assert report["warnings"]["invalid_unit_cost"] == 3
+    assert not any(report["critical_issues"].values())
+
+
+def test_detect_missing_and_invalid_cost_as_non_blocking_warnings():
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4, 5],
+        "quantity": [1, 1, 1, 1, 1],
+        "unit_price": [100, 100, 100, 100, 100],
+        "unit_cost": [0, None, "  ", -5, "abc"],
+    })
+
+    report = validate_data(df)
+
+    assert report["missing_unit_cost"] == 2
+    assert report["invalid_unit_cost"] == 2
+    assert report["warnings"]["missing_unit_cost"] == 2
+    assert report["warnings"]["invalid_unit_cost"] == 2
+    assert not any(report["critical_issues"].values())

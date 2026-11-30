@@ -108,3 +108,83 @@ def test_total_cost_column_supported():
     assert results["total_cost"] == pytest.approx(520.0)
     assert results["net_profit"] == pytest.approx(280.0)
     assert results["profit_margin_pct"] == pytest.approx(35.0)
+
+
+def test_partial_and_invalid_cost_product_level_and_clean_pipeline():
+    from analyzer.cleaner import clean_data
+
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "product": ["Laptop", "Laptop", "Mouse", "Keyboard"],
+        "region": ["Cairo", "Cairo", "Giza", "Aswan"],
+        "payment_method": ["Cash", "Card", "Cash", "Wallet"],
+        "quantity": [1, 1, 2, 1],
+        "unit_price": [1000, 1000, 100, 500],
+        "unit_cost": [800, None, 0, -50],
+    })
+
+    cleaned, _ = clean_data(df, missing_strategy="drop")
+    assert len(cleaned) == 4  # All valid sales rows survive
+
+    results = analyze_sales(cleaned)
+
+    # Known rows: Laptop #1 (rev=1000, cost=800) and Mouse (rev=200, cost=0)
+    assert results["total_revenue"] == pytest.approx(2700.0)
+    assert results["known_revenue"] == pytest.approx(1200.0)
+    assert results["known_cost"] == pytest.approx(800.0)
+    assert results["known_profit"] == pytest.approx(400.0)
+    assert results["known_profit_margin_pct"] == pytest.approx(
+        (400.0 / 1200.0) * 100.0
+    )
+    assert results["record_coverage_pct"] == pytest.approx(50.0)
+    assert results["revenue_coverage_pct"] == pytest.approx(
+        (1200.0 / 2700.0) * 100.0
+    )
+    assert results["missing_cost_records"] == 1
+    assert results["invalid_cost_records"] == 1
+    assert results["is_partial_cost_data"] is True
+    assert results["cost_warning"] is not None
+
+    by_product = results["by_product"]
+    # Laptop: 1 known (rev=1000, cost=800) + 1 missing (rev=1000)
+    assert by_product.loc["Laptop", "total_revenue"] == pytest.approx(2000.0)
+    assert by_product.loc["Laptop", "known_revenue"] == pytest.approx(1000.0)
+    assert by_product.loc["Laptop", "known_cost"] == pytest.approx(800.0)
+    assert by_product.loc["Laptop", "known_profit"] == pytest.approx(200.0)
+    assert by_product.loc["Laptop", "known_profit_margin_pct"] == pytest.approx(20.0)
+    assert by_product.loc["Laptop", "record_coverage_pct"] == pytest.approx(50.0)
+    assert by_product.loc["Laptop", "revenue_coverage_pct"] == pytest.approx(50.0)
+
+    # Mouse: legitimate 0 cost -> 100% margin, 100% coverage
+    assert by_product.loc["Mouse", "known_cost"] == pytest.approx(0.0)
+    assert by_product.loc["Mouse", "known_profit"] == pytest.approx(200.0)
+    assert by_product.loc["Mouse", "known_profit_margin_pct"] == pytest.approx(100.0)
+
+    # Keyboard: invalid cost (-50) -> no known costs -> NaN (N/A), 0% coverage
+    assert pd.isna(by_product.loc["Keyboard", "known_cost"])
+    assert pd.isna(by_product.loc["Keyboard", "known_profit"])
+    assert pd.isna(by_product.loc["Keyboard", "known_profit_margin_pct"])
+    assert by_product.loc["Keyboard", "record_coverage_pct"] == pytest.approx(0.0)
+    assert by_product.loc["Keyboard", "revenue_coverage_pct"] == pytest.approx(0.0)
+
+
+def test_all_missing_costs_analysis_continues_with_na():
+    df = pd.DataFrame({
+        "order_id": [1, 2],
+        "product": ["Laptop", "Mouse"],
+        "quantity": [1, 2],
+        "unit_price": [1000, 100],
+        "unit_cost": [None, None],
+    })
+
+    results = analyze_sales(df)
+
+    assert results["total_revenue"] == pytest.approx(1200.0)
+    assert results["known_revenue"] == pytest.approx(0.0)
+    assert results["known_cost"] is None
+    assert results["known_profit"] is None
+    assert results["known_profit_margin_pct"] is None
+    assert results["missing_cost_records"] == 2
+    assert results["cost_warning"] is not None
+    assert pd.isna(results["by_product"].loc["Laptop", "known_profit"])
+    assert pd.isna(results["by_product"].loc["Laptop", "known_profit_margin_pct"])

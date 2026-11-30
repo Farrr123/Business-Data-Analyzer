@@ -13,3 +13,5 @@ pyparsing==3.3.3
 python-dateutil==4.0.0
 seaborn==0.13.2
 tzdata==2026.6
+
+python-calamine==0.9.1

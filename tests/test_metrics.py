@@ -1,0 +1,145 @@
+"""Tests for NumPy-based financial KPI, growth rate, and statistical calculations."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from analyzer.metrics import (
+    compute_cost_array,
+    compute_descriptive_stats,
+    compute_financial_kpis,
+    compute_growth_rates_array,
+    compute_period_growth,
+    compute_profit_margin_array,
+    compute_revenue_array,
+)
+
+
+def test_compute_revenue_and_cost_arrays():
+    revenue = compute_revenue_array([2, 3], [100, 200])
+    np.testing.assert_allclose(revenue, [200.0, 600.0])
+
+    cost_from_unit = compute_cost_array([2, 3], unit_cost=[60, 150])
+    np.testing.assert_allclose(cost_from_unit, [120.0, 450.0])
+
+    cost_from_total = compute_cost_array([2, 3], total_cost=[100, 400])
+    np.testing.assert_allclose(cost_from_total, [100.0, 400.0])
+
+    assert compute_cost_array([2, 3]) is None
+
+
+def test_compute_profit_margin_array_handles_zero_revenue():
+    margins = compute_profit_margin_array([1000.0, 0.0, 500.0], [250.0, 0.0, -50.0])
+
+    assert margins[0] == pytest.approx(25.0)
+    assert np.isnan(margins[1])
+    assert margins[2] == pytest.approx(-10.0)
+
+
+def test_compute_financial_kpis_with_cost():
+    kpis = compute_financial_kpis(
+        quantity=[2, 5],
+        unit_price=[1000, 100],
+        unit_cost=[700, 60],
+        order_count=2,
+    )
+
+    assert kpis["has_cost_data"] is True
+    assert kpis["total_revenue"] == pytest.approx(2500.0)
+    assert kpis["total_cost"] == pytest.approx(1700.0)
+    assert kpis["net_profit"] == pytest.approx(800.0)
+    assert kpis["profit_margin_pct"] == pytest.approx(32.0)
+    assert kpis["average_order_value"] == pytest.approx(1250.0)
+    assert kpis["total_quantity_sold"] == pytest.approx(7.0)
+    assert kpis["total_orders"] == 2
+
+
+def test_compute_financial_kpis_without_cost():
+    kpis = compute_financial_kpis(
+        quantity=[2, 3],
+        unit_price=[100, 200],
+        order_count=2,
+    )
+
+    assert kpis["has_cost_data"] is False
+    assert kpis["total_revenue"] == pytest.approx(800.0)
+    assert kpis["total_cost"] is None
+    assert kpis["net_profit"] is None
+    assert kpis["profit_margin_pct"] is None
+
+
+def test_compute_financial_kpis_zero_revenue_margin_is_none():
+    kpis = compute_financial_kpis(
+        quantity=[0.0],
+        unit_price=[100.0],
+        unit_cost=[50.0],
+        order_count=1,
+    )
+
+    assert kpis["total_revenue"] == 0.0
+    assert kpis["profit_margin_pct"] is None
+
+
+def test_compute_growth_rates_array():
+    growth = compute_growth_rates_array([100.0, 150.0, 120.0])
+
+    assert np.isnan(growth[0])
+    assert growth[1] == pytest.approx(50.0)
+    assert growth[2] == pytest.approx(-20.0)
+
+
+def test_compute_growth_rates_array_handles_zero_and_single():
+    growth_zero = compute_growth_rates_array([0.0, 100.0, 200.0])
+    assert np.isnan(growth_zero[0])
+    assert np.isnan(growth_zero[1])
+    assert growth_zero[2] == pytest.approx(100.0)
+
+    single = compute_growth_rates_array([500.0])
+    assert single.size == 1 and np.isnan(single[0])
+
+    empty = compute_growth_rates_array([])
+    assert empty.size == 0
+
+
+def test_compute_period_growth_monthly(sample_financial_sales_df):
+    df = sample_financial_sales_df.copy()
+    df["total_sales"] = df["quantity"] * df["unit_price"]
+    df["total_cost"] = df["quantity"] * df["unit_cost"]
+
+    # Jan: rev=2000+500=2500, cost=1500+300=1800, profit=700
+    # Feb: rev=4000+1000=5000, cost=3000+600=3600, profit=1400
+    # Growth Jan -> Feb: revenue +100%, profit +100%
+    growth = compute_period_growth(df, freq="ME")
+
+    assert growth["periods_count"] == 2
+    assert growth["overall_revenue_growth_pct"] == pytest.approx(100.0)
+    assert growth["average_period_revenue_growth_pct"] == pytest.approx(100.0)
+    assert growth["overall_profit_growth_pct"] == pytest.approx(100.0)
+    assert growth["average_period_profit_growth_pct"] == pytest.approx(100.0)
+    assert list(growth["period_summary"]["period"]) == ["2026-01", "2026-02"]
+
+
+def test_compute_period_growth_missing_date_column():
+    df = pd.DataFrame({"total_sales": [100.0, 200.0]})
+    growth = compute_period_growth(df, freq="D")
+
+    assert growth["periods_count"] == 0
+    assert growth["overall_revenue_growth_pct"] is None
+    assert growth["period_summary"].empty
+
+
+def test_compute_descriptive_stats():
+    stats = compute_descriptive_stats([10.0, 20.0, 30.0, 40.0, np.nan, float("inf")])
+
+    assert stats["count"] == 4
+    assert stats["mean"] == pytest.approx(25.0)
+    assert stats["median"] == pytest.approx(25.0)
+    assert stats["min"] == pytest.approx(10.0)
+    assert stats["max"] == pytest.approx(40.0)
+    assert stats["q1"] == pytest.approx(17.5)
+    assert stats["q3"] == pytest.approx(32.5)
+    assert stats["iqr"] == pytest.approx(15.0)
+
+    empty_stats = compute_descriptive_stats([np.nan, float("inf")])
+    assert empty_stats["count"] == 0
+    assert empty_stats["mean"] is None

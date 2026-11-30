@@ -1,4 +1,3 @@
-
 import pandas as pd
 import pytest
 
@@ -15,6 +14,20 @@ def test_validate_clean_dataset(sample_sales_df):
     assert report["invalid_quantity"] == 0
     assert report["invalid_unit_price"] == 0
     assert report["invalid_dates"] == 0
+    assert report["critical_issues"] == {
+        "missing_required_columns": [],
+        "missing_required_values": {},
+        "invalid_quantity": 0,
+        "invalid_unit_price": 0,
+    }
+
+    assert report["warnings"] == {
+        "missing_optional_columns": [],
+        "missing_optional_values": {},
+        "duplicate_rows": 0,
+        "duplicate_order_ids": 0,
+        "invalid_dates": 0,
+    }
 
 
 def test_detect_data_quality_issues():
@@ -73,3 +86,125 @@ def test_optional_columns():
 def test_invalid_input_type():
     with pytest.raises(TypeError):
         validate_data([1, 2, 3])
+        
+def test_detect_missing_required_columns():
+    df = pd.DataFrame({
+        "product": ["Laptop", "Mouse"],
+        "region": ["Cairo", "Aswan"],
+    })
+
+    report = validate_data(df)
+
+    assert report["critical_issues"]["missing_required_columns"] == [
+        "order_id",
+        "quantity",
+        "unit_price",
+    ]
+
+def test_detect_missing_required_values():
+    df = pd.DataFrame({
+        "order_id": [1, 2, None],
+        "quantity": [2, None, 3],
+        "unit_price": [100, 200, None],
+    })
+
+    report = validate_data(df)
+
+    assert report["critical_issues"]["missing_required_values"] == {
+        "order_id": 1,
+        "quantity": 1,
+        "unit_price": 1,
+    }
+
+def test_detect_invalid_quantity_and_unit_price():
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3],
+        "quantity": [0, -2, 3],
+        "unit_price": [100, -50, 0],
+    })
+
+    report = validate_data(df)
+
+    assert report["critical_issues"]["invalid_quantity"] == 2
+    assert report["critical_issues"]["invalid_unit_price"] == 2
+    
+def test_detect_warnings():
+    df = pd.DataFrame({
+        "order_id": [1, 1, 2],
+        "product": ["Laptop", "Laptop", "Mouse"],
+        "region": ["Cairo", "Cairo", "Aswan"],
+        "quantity": [2, 2, 5],
+        "unit_price": [1000, 1000, 100],
+        "payment_method": ["Cash", "Cash", "Card"],
+    })
+
+    report = validate_data(df)
+
+    assert report["warnings"] == {
+        "missing_optional_columns": [],
+        "missing_optional_values": {},
+        "duplicate_rows": 1,
+        "duplicate_order_ids": 1,
+        "invalid_dates": 0,
+    }
+
+def test_detect_infinite_values():
+    df = pd.DataFrame({
+        "order_id": [1, 2],
+        "quantity": [2, float("inf")],
+        "unit_price": [100, float("-inf")],
+    })
+
+    report = validate_data(df)
+
+    assert report["critical_issues"]["invalid_quantity"] == 1
+    assert report["critical_issues"]["invalid_unit_price"] == 1
+
+def test_detect_blank_strings_without_double_counting():
+    df = pd.DataFrame({
+        "order_id": ["", " ", "A", "A"],
+        "quantity": ["", " ", "2", "bad"],
+        "unit_price": [" ", "", "10", "bad"],
+        "product": ["", "  ", "Laptop", None],
+    })
+
+    report = validate_data(df)
+
+    assert report["missing_values"]["order_id"] == 2
+    assert report["missing_values"]["quantity"] == 2
+    assert report["missing_values"]["unit_price"] == 2
+    assert report["missing_values"]["product"] == 3
+
+    assert report["critical_issues"]["missing_required_values"] == {
+        "order_id": 2,
+        "quantity": 2,
+        "unit_price": 2,
+    }
+
+    assert report["invalid_quantity"] == 1
+    assert report["invalid_unit_price"] == 1
+    assert report["duplicate_order_ids"] == 1
+
+
+def test_reject_duplicate_column_names():
+    df = pd.DataFrame(
+        [[1, 2, 100]],
+        columns=["order_id", "quantity", "quantity"],
+    )
+
+    with pytest.raises(ValueError, match="Duplicate column names"):
+        validate_data(df)
+
+
+def test_detect_invalid_unit_cost():
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "quantity": [2, 3, 4, 5],
+        "unit_price": [100, 200, 300, 400],
+        "unit_cost": [0, -10, "bad", float("inf")],
+    })
+
+    report = validate_data(df)
+
+    assert report["invalid_unit_cost"] == 3
+    assert report["warnings"]["invalid_unit_cost"] == 3

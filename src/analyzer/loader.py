@@ -1,5 +1,6 @@
 
 from pathlib import Path
+from zipfile import BadZipFile
 
 import pandas as pd
 
@@ -40,9 +41,12 @@ def load_data(file_path: str | Path) -> pd.DataFrame:
         if file_path.suffix.lower() == ".csv":
             return pd.read_csv(file_path)
 
-        return pd.read_excel(file_path)
+        if file_path.suffix.lower() == ".xls":
+            return pd.read_excel(file_path, engine="calamine")
 
-    except (ValueError, OSError, ImportError) as error:
+        return pd.read_excel(file_path, engine="openpyxl")
+
+    except (ValueError, OSError, ImportError, BadZipFile) as error:
         raise RuntimeError(
             f"Failed to load file: {file_path}"
         ) from error

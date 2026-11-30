@@ -152,3 +152,31 @@ def test_load_excel_explicit_sheet_name(tmp_path):
 
     df = load_data(file_path, sheet_name="Sales")
     assert df.loc[0, "order_id"] == 99
+
+
+def test_load_binary_streams_csv_and_excel():
+    import io
+
+    csv_stream = io.BytesIO(b"order_id;quantity;unit_price\n1;2;150\n")
+    df_csv = load_data(csv_stream, file_format=".csv")
+    assert list(df_csv.columns) == ["order_id", "quantity", "unit_price"]
+    assert df_csv.loc[0, "unit_price"] == 150
+
+    # Named stream infers format from .name without explicit file_format.
+    named_stream = io.BytesIO(b"order_id,quantity,unit_price\n7,3,200\n")
+    named_stream.name = "upload.csv"
+    df_named = load_data(named_stream)
+    assert df_named.loc[0, "order_id"] == 7
+
+    # Excel BytesIO stream.
+    excel_buf = io.BytesIO()
+    pd.DataFrame({"order_id": [5], "quantity": [2], "unit_price": [90]}).to_excel(
+        excel_buf, index=False, engine="openpyxl"
+    )
+    excel_buf.seek(0)
+    df_xlsx = load_data(excel_buf, file_format="xlsx")
+    assert df_xlsx.loc[0, "order_id"] == 5
+
+    # Unnamed stream without file_format raises ValueError.
+    with pytest.raises(ValueError, match="file_format"):
+        load_data(io.BytesIO(b"order_id,quantity,unit_price\n1,2,10\n"))

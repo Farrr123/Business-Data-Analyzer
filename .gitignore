@@ -3,13 +3,17 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
 .ipynb_checkpoints/
+
 # Build artifacts
 *.egg-info/
 build/
 dist/
 
-# Generated reports and charts
+# Processed data and generated reports/charts
+data/processed/*.csv
 reports/exports/*.xlsx
 reports/exports/.~lock.*
 reports/charts/*.png

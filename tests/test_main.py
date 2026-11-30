@@ -1,273 +1,196 @@
+"""Tests for the thin argparse CLI wrapper in main.py."""
+
 import pandas as pd
 
 import main
 
 
-def test_main_stops_on_critical_issues(monkeypatch):
-    sample_df = pd.DataFrame({
-        "quantity": [2],
-        "unit_price": [100],
-    })
+def test_main_stops_on_critical_issues(tmp_path, capsys):
+    csv_path = tmp_path / "missing_order_id.csv"
+    pd.DataFrame({"quantity": [2], "unit_price": [100]}).to_csv(
+        csv_path, index=False
+    )
 
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
+    exit_code = main.main([
+        "--input",
+        str(csv_path),
+        "--no-charts",
+        "--no-excel",
+    ])
 
-    analysis_called = False
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "missing required columns" in captured.out
 
-    def fake_analyze_sales(df):
-        nonlocal analysis_called
-        analysis_called = True
 
-    monkeypatch.setattr(main, "analyze_sales", fake_analyze_sales)
-
-    main.main()
-
-    assert analysis_called is False
-    
-def test_main_continues_on_warnings(monkeypatch):
-    sample_df = pd.DataFrame({
+def test_main_continues_on_warnings(tmp_path, capsys):
+    csv_path = tmp_path / "warnings.csv"
+    pd.DataFrame({
         "order_id": [1, 1],
         "quantity": [2, 2],
         "unit_price": [100, 100],
         "product": ["Laptop", "Laptop"],
         "region": ["Aswan", "Aswan"],
         "payment_method": ["Cash", "Cash"],
-    })
+    }).to_csv(csv_path, index=False)
 
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
+    exit_code = main.main([
+        "--input",
+        str(csv_path),
+        "--no-charts",
+        "--no-excel",
+    ])
 
-    analysis_called = False
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "Total Revenue: 400.00" in captured.out
 
-    def fake_analyze_sales(df):
-        nonlocal analysis_called
-        analysis_called = True
-        return {
-            "total_revenue": 400,
-            "total_quantity_sold": 4,
-            "total_orders": 1,
-        }
 
-    monkeypatch.setattr(main, "analyze_sales", fake_analyze_sales)
-
-    monkeypatch.setattr(main, "plot_revenue_by_product", lambda _: None)
-    monkeypatch.setattr(main, "plot_quantity_by_product", lambda _: None)
-    monkeypatch.setattr(main, "plot_revenue_by_region", lambda _: None)
-    monkeypatch.setattr(main, "plot_quantity_by_region", lambda _: None)
-    monkeypatch.setattr(main, "plot_revenue_by_payment_method", lambda _: None)
-    monkeypatch.setattr(main, "plot_orders_by_payment_method", lambda _: None)
-    monkeypatch.setattr(main, "export_to_excel", lambda *_: None)
-
-    main.main()
-
-    assert analysis_called is True
-    
-def test_main_continues_on_clean_data(monkeypatch):
-    sample_df = pd.DataFrame({
+def test_main_continues_on_clean_data_and_writes_outputs_to_tmp_path(tmp_path):
+    csv_path = tmp_path / "clean.csv"
+    pd.DataFrame({
         "order_id": [1, 2],
         "quantity": [2, 3],
         "unit_price": [100, 200],
         "product": ["Laptop", "Mouse"],
         "region": ["Aswan", "Cairo"],
         "payment_method": ["Cash", "Card"],
-    })
+    }).to_csv(csv_path, index=False)
 
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
+    excel_out = tmp_path / "out" / "report.xlsx"
+    charts_out = tmp_path / "out" / "charts"
 
-    analysis_called = False
-    export_called = False
+    exit_code = main.main([
+        "--input",
+        str(csv_path),
+        "--output",
+        str(excel_out),
+        "--charts-dir",
+        str(charts_out),
+    ])
 
-    def fake_analyze_sales(df):
-        nonlocal analysis_called
-        analysis_called = True
-        return {
-            "total_revenue": 800,
-            "total_quantity_sold": 5,
-            "total_orders": 2,
-        }
+    assert exit_code == 0
+    assert excel_out.is_file()
+    assert len(list(charts_out.glob("*.png"))) == 6
 
-    def fake_export_to_excel(results, path):
-        nonlocal export_called
-        export_called = True
 
-    monkeypatch.setattr(main, "analyze_sales", fake_analyze_sales)
-    monkeypatch.setattr(main, "export_to_excel", fake_export_to_excel)
+def test_main_handles_missing_file(tmp_path, capsys):
+    missing_path = tmp_path / "does_not_exist.csv"
 
-    monkeypatch.setattr(main, "plot_revenue_by_product", lambda _: None)
-    monkeypatch.setattr(main, "plot_quantity_by_product", lambda _: None)
-    monkeypatch.setattr(main, "plot_revenue_by_region", lambda _: None)
-    monkeypatch.setattr(main, "plot_quantity_by_region", lambda _: None)
-    monkeypatch.setattr(main, "plot_revenue_by_payment_method", lambda _: None)
-    monkeypatch.setattr(main, "plot_orders_by_payment_method", lambda _: None)
-
-    main.main()
-
-    assert analysis_called is True
-    assert export_called is True
-
-def test_main_handles_missing_file(monkeypatch, capsys):
-    def raise_file_not_found(_):
-        raise FileNotFoundError("File not found")
-
-    monkeypatch.setattr(main, "load_data", raise_file_not_found)
-
-    main.main()
+    exit_code = main.main([
+        "--input",
+        str(missing_path),
+        "--no-charts",
+        "--no-excel",
+    ])
 
     captured = capsys.readouterr()
+    assert exit_code == 1
     assert "Error loading data" in captured.out
 
 
-def test_main_generates_all_six_charts(monkeypatch):
-    sample_df = pd.DataFrame({
-        "order_id": [1, 2],
-        "quantity": [2, 3],
-        "unit_price": [100, 200],
-        "product": ["Laptop", "Mouse"],
-        "region": ["Aswan", "Cairo"],
-        "payment_method": ["Cash", "Card"],
-    })
-
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
-    monkeypatch.setattr(
-        main,
-        "analyze_sales",
-        lambda _: {
-            "total_revenue": 800,
-            "total_quantity_sold": 5,
-            "total_orders": 2,
-        },
-    )
-
-    chart_calls = []
-
-    chart_functions = [
-        "plot_revenue_by_product",
-        "plot_quantity_by_product",
-        "plot_revenue_by_region",
-        "plot_quantity_by_region",
-        "plot_revenue_by_payment_method",
-        "plot_orders_by_payment_method",
-    ]
-
-    for function_name in chart_functions:
-        monkeypatch.setattr(
-            main,
-            function_name,
-            lambda _, name=function_name: chart_calls.append(name),
-        )
-
-    monkeypatch.setattr(main, "export_to_excel", lambda *_: None)
-
-    main.main()
-
-    assert len(chart_calls) == 6
-    assert set(chart_calls) == set(chart_functions)
-
-
-def test_main_handles_export_failure(monkeypatch, capsys):
-    sample_df = pd.DataFrame({
+def test_main_handles_export_failure(monkeypatch, capsys, tmp_path):
+    csv_path = tmp_path / "clean.csv"
+    pd.DataFrame({
         "order_id": [1],
         "quantity": [2],
         "unit_price": [100],
         "product": ["Laptop"],
         "region": ["Aswan"],
         "payment_method": ["Cash"],
-    })
+    }).to_csv(csv_path, index=False)
 
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
-    monkeypatch.setattr(
-        main,
-        "analyze_sales",
-        lambda _: {
-            "total_revenue": 200,
-            "total_quantity_sold": 2,
-            "total_orders": 1,
-        },
-    )
-
-    chart_functions = [
-        "plot_revenue_by_product",
-        "plot_quantity_by_product",
-        "plot_revenue_by_region",
-        "plot_quantity_by_region",
-        "plot_revenue_by_payment_method",
-        "plot_orders_by_payment_method",
-    ]
-
-    for function_name in chart_functions:
-        monkeypatch.setattr(main, function_name, lambda _: None)
-
-    def raise_export_error(*_):
+    def raise_export_error(*_, **__):
         raise OSError("Disk is full")
 
-    monkeypatch.setattr(main, "export_to_excel", raise_export_error)
+    monkeypatch.setattr(main, "run_pipeline", raise_export_error)
 
-    main.main()
+    exit_code = main.main(["--input", str(csv_path), "--no-charts"])
 
     captured = capsys.readouterr()
+    assert exit_code == 1
     assert "Error exporting report" in captured.out
 
 
-def test_main_cleans_invalid_rows_and_continues(monkeypatch):
-    sample_df = pd.DataFrame({
+def test_main_cleans_invalid_rows_and_continues(tmp_path, capsys):
+    csv_path = tmp_path / "dirty.csv"
+    pd.DataFrame({
         "order_id": [1, 2, 3],
         "quantity": [2, -5, 3],
         "unit_price": [100, 200, None],
         "product": ["Laptop", "Mouse", "Keyboard"],
         "region": ["Cairo", "Aswan", "Giza"],
         "payment_method": ["Cash", "Card", "Wallet"],
-    })
+    }).to_csv(csv_path, index=False)
 
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
+    exit_code = main.main([
+        "--input",
+        str(csv_path),
+        "--no-charts",
+        "--no-excel",
+    ])
 
-    received_df = None
-
-    def capture_analyze(df):
-        nonlocal received_df
-        received_df = df.copy()
-        return {
-            "total_revenue": 200.0,
-            "total_quantity_sold": 2.0,
-            "total_orders": 1,
-        }
-
-    monkeypatch.setattr(main, "analyze_sales", capture_analyze)
-    for fn in (
-        "plot_revenue_by_product",
-        "plot_quantity_by_product",
-        "plot_revenue_by_region",
-        "plot_quantity_by_region",
-        "plot_revenue_by_payment_method",
-        "plot_orders_by_payment_method",
-    ):
-        monkeypatch.setattr(main, fn, lambda _: None)
-    monkeypatch.setattr(main, "export_to_excel", lambda *_: None)
-
-    main.main()
-
-    assert received_df is not None
-    assert len(received_df) == 1
-    assert received_df.loc[0, "order_id"] == 1
-    assert "is_outlier" in received_df.columns
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "Final rows: 1" in captured.out
+    assert "Total Revenue: 200.00" in captured.out
 
 
-def test_main_stops_when_no_valid_rows_after_cleaning(monkeypatch, capsys):
-    sample_df = pd.DataFrame({
+def test_main_stops_when_no_valid_rows_after_cleaning(tmp_path, capsys):
+    csv_path = tmp_path / "all_invalid.csv"
+    pd.DataFrame({
         "order_id": [1, 2],
         "quantity": [-1, 0],
         "unit_price": [100, 200],
-    })
+    }).to_csv(csv_path, index=False)
 
-    monkeypatch.setattr(main, "load_data", lambda _: sample_df)
-
-    analysis_called = False
-
-    def fake_analyze(_):
-        nonlocal analysis_called
-        analysis_called = True
-
-    monkeypatch.setattr(main, "analyze_sales", fake_analyze)
-
-    main.main()
+    exit_code = main.main([
+        "--input",
+        str(csv_path),
+        "--no-charts",
+        "--no-excel",
+    ])
 
     captured = capsys.readouterr()
-    assert analysis_called is False
+    assert exit_code == 1
     assert "No valid rows remaining after cleaning" in captured.out
+
+
+def test_cli_parser_accepts_all_flags():
+    parser = main.build_parser()
+    args = parser.parse_args([
+        "--input",
+        "sales.csv",
+        "--output",
+        "out.xlsx",
+        "--charts-dir",
+        "charts",
+        "--no-charts",
+        "--no-excel",
+        "--freq",
+        "auto",
+        "--encoding",
+        "cp1256",
+        "--sheet-name",
+        "Sales",
+        "--dayfirst",
+        "--decimal-separator",
+        ",",
+        "--outlier-method",
+        "mad",
+        "--outlier-mode",
+        "grouped",
+        "--outlier-group-by",
+        "product",
+    ])
+
+    assert args.no_charts is True
+    assert args.no_excel is True
+    assert args.freq == "auto"
+    assert args.encoding == "cp1256"
+    assert args.sheet_name == "Sales"
+    assert args.dayfirst is True
+    assert args.decimal_separator == ","
+    assert args.outlier_method == "mad"
+    assert args.outlier_mode == "grouped"
+    assert args.outlier_group_by == "product"

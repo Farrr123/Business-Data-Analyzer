@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
+"""Quick inspection script for the default raw sales dataset."""
+
 import pandas as pd
 
-df = pd.read_csv("data/raw/sales_data.csv")
+from analyzer.config import DEFAULT_DATA_FILE
+
+df = pd.read_csv(DEFAULT_DATA_FILE)
 
 print("===== FIRST 5 ROWS =====")
 print(df.head())

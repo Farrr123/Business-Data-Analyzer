@@ -108,6 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OUTLIER_GROUP_BY,
         help="Grouping column when --outlier-mode=grouped.",
     )
+    parser.add_argument(
+        "--currency",
+        default="EGP",
+        help="Currency symbol displayed in reports (default: EGP).",
+    )
     return parser
 
 
@@ -125,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         outlier_mode=args.outlier_mode,
         outlier_group_by=args.outlier_group_by,
         growth_freq=args.freq,
+        currency_symbol=args.currency,
         generate_charts=not args.no_charts,
         export_excel=not args.no_excel,
     )

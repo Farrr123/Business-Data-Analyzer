@@ -11,9 +11,12 @@ A modular Python tool for validating, cleaning, analyzing, and reporting busines
 - `src/analyzer/metrics.py`: Vectorized NumPy calculations for financial KPIs (total revenue, total cost, net profit, profit margin, AOV), period-over-period growth rates, and descriptive statistics.
 - `src/analyzer/sales_analysis.py`: Orchestrates financial KPIs, growth metrics, descriptive statistics, and grouped sales/profitability breakdowns.
 - `src/analyzer/reporter.py`: Formatted console reporting for quality, cleaning, and analysis summaries.
-- `src/analyzer/charts.py`: Generates PNG charts into `reports/charts/`.
-- `src/analyzer/exporter.py`: Exports a formatted Excel workbook (`Summary` dashboard, detail tables, and `Financial KPIs` sheet) into `reports/exports/sales_report.xlsx`.
-- `main.py`: End-to-end pipeline entry point.
+- `src/analyzer/models.py`: Typed `AnalysisConfig` and `PipelineResult` dataclasses.
+- `src/analyzer/pipeline.py`: Reusable stateless `run_pipeline()` orchestrator for CLI, Desktop GUI, and API callers.
+- `src/analyzer/charts.py`: Thread-safe OO Matplotlib (`FigureCanvasAgg`) PNG chart generation.
+- `src/analyzer/excel/`: Modular Excel Design System (`styles.py`, `security.py`, `layout.py`, `dashboard.py`, `detail_sheets.py`, `financial_sheet.py`, `workbook.py`) with Formula Injection protection, dynamic `TableBounds`, and Linux-safe column sizing.
+- `src/analyzer/exporter.py`: Backward-compatible facade for Excel export (`Path` or `BinaryIO` streams).
+- `main.py`: Thin `argparse` CLI wrapper (`--input`, `--output`, `--currency`, `--freq`, `--outlier-mode`, etc.).
 
 ## Sample Data Note
 
@@ -30,12 +33,12 @@ Missing or invalid cost entries (`NaN`, non-numeric, negative, or `±inf`) are p
 
 Running the pipeline generates the following outputs:
 
-- `reports/exports/sales_report.xlsx`: A formatted Excel workbook containing:
-  - `Summary`: Main dashboard and key business metrics.
-  - `By Product`: Product-level sales and profitability analysis.
-  - `By Region`: Regional sales and profitability analysis.
-  - `By Payment Method`: Payment-method breakdown.
-  - `Financial KPIs`: Financial metrics, cost coverage, and profitability.
+- `reports/exports/sales_report.xlsx`: A formatted Excel workbook containing 5 sheets (Landscape, fit-to-1-page-wide):
+  - `Summary`: Executive dashboard with 3 core KPI cards, deterministic Executive Insights, 3 dynamically linked charts, and a Report Metadata & Data Quality footer.
+  - `By Product`: Product sales breakdown with `Revenue Share %`, `ABC Class` (`A <= 80%`, `B <= 95%`, `C > 95%` cumulative revenue), Excel Table, and a Revenue vs. Known Profit (or Revenue Share %) chart.
+  - `By Region`: Regional sales breakdown with `Revenue Share %`, Excel Table, and a sorted horizontal bar chart.
+  - `By Payment Method`: Payment channel breakdown with `Total Orders`, `Revenue Share %`, Excel Table, and a Revenue by Payment Method chart.
+  - `Financial KPIs`: Hybrid executive financial sheet with 5 KPI cards, wrapped cost-coverage status/warning banner, Financial Overview metrics, Period-over-Period Growth Table (with `ISNUMBER()`-guarded conditional formatting), and Product Profitability Table (known-cost basis with `N/A` integrity).
 - `reports/charts/`: Generated PNG charts.
 
 These files are generated locally and excluded from Git. Run `main.py` to regenerate them.

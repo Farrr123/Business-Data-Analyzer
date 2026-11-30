@@ -182,6 +182,8 @@ def test_cli_parser_accepts_all_flags():
         "grouped",
         "--outlier-group-by",
         "product",
+        "--currency",
+        "USD",
     ])
 
     assert args.no_charts is True
@@ -194,3 +196,4 @@ def test_cli_parser_accepts_all_flags():
     assert args.outlier_method == "mad"
     assert args.outlier_mode == "grouped"
     assert args.outlier_group_by == "product"
+    assert args.currency == "USD"

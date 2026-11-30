@@ -201,7 +201,13 @@ def run_pipeline(
         else:
             resolved_excel_path = EXPORTS_DIR / "sales_report.xlsx"
 
-        export_to_excel(analysis_results, resolved_excel_path)
+        export_to_excel(
+            analysis_results,
+            resolved_excel_path,
+            currency_symbol=cfg.currency_symbol,
+            metadata=metadata,
+            cleaning_report=cleaning_report,
+        )
         excel_path = resolved_excel_path
 
     _notify(on_progress, "complete", 100)

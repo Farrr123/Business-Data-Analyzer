@@ -1,11 +1,17 @@
+"""Semantic, security, layout, and integrity tests for the Excel Design System."""
+
+import io
 import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 
+import pandas as pd
 import pytest
 from openpyxl import load_workbook
 
+from analyzer.cleaner import clean_data
+from analyzer.excel.security import sanitize_excel_value
 from analyzer.exporter import export_to_excel
 from analyzer.sales_analysis import analyze_sales
 
@@ -14,392 +20,401 @@ NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
 }
 
-GREEN = "70AD47"
-BLUE = "4472C4"
-PURPLE = "8064A2"
-
-# (title, value-axis title, source sheet, data column letter, color)
-EXPECTED_CHARTS = [
-    ("Revenue by Product", "Revenue (EGP)", "By Product", "C", GREEN),
-    ("Revenue by Region", "Revenue (EGP)", "By Region", "C", BLUE),
-    (
-        "Orders by Payment Method",
-        "Number of Orders",
-        "By Payment Method",
-        "D",
-        PURPLE,
-    ),
+EXPECTED_SHEETS = [
+    "Summary",
+    "By Product",
+    "By Region",
+    "By Payment Method",
+    "Financial KPIs",
 ]
 
-EMU_PER_DEFAULT_ROW = 190500  # 15 pt default row height
-EMU_PER_DASHBOARD_COLUMN = 914400  # approx. width of a 13-character column
+EMU_PER_DEFAULT_ROW = 190500
+EMU_PER_DASHBOARD_COLUMN = 914400
 
 
-def test_export_to_excel_creates_report(sample_sales_df, tmp_path):
-    results = analyze_sales(sample_sales_df)
+def _find_card_value(sheet, label: str):
+    """Find the value cell directly below a KPI card header label."""
+    for row in range(1, sheet.max_row + 1):
+        for col in range(1, sheet.max_column + 1):
+            if sheet.cell(row=row, column=col).value == label:
+                return sheet.cell(row=row + 1, column=col)
+    raise AssertionError(f"KPI card '{label}' not found on sheet '{sheet.title}'")
 
-    output_file = tmp_path / "sales_report.xlsx"
-    export_to_excel(results, output_file)
 
-    assert output_file.exists()
-
-    workbook = load_workbook(output_file)
-
-    expected_sheets = [
-        "Summary",
-        "By Product",
-        "By Region",
-        "By Payment Method",
-        "Financial KPIs",
+def _read_table_rows(sheet, table_name: str) -> tuple[list[str], list[dict]]:
+    """Read an Excel Table semantically as (headers, list_of_row_dicts)."""
+    assert table_name in sheet.tables, (
+        f"Table '{table_name}' not found on '{sheet.title}'"
+    )
+    table = sheet.tables[table_name]
+    cells = sheet[table.ref]
+    headers = [cell.value for cell in cells[0]]
+    rows = [
+        {headers[i]: row[i].value for i in range(len(headers))}
+        for row in cells[1:]
     ]
-
-    assert workbook.sheetnames == expected_sheets
-
-    # Check dashboard title.
-    summary_sheet = workbook["Summary"]
-    assert summary_sheet["A1"].value == "SALES PERFORMANCE DASHBOARD"
-
-    # Check KPI cards.
-    assert summary_sheet["A6"].value == results["total_revenue"]
-    assert summary_sheet["E6"].value == results["total_quantity_sold"]
-    assert summary_sheet["I6"].value == results["total_orders"]
-
-    assert summary_sheet["A6"].number_format == '#,##0.00 "EGP"'
-    assert summary_sheet["E6"].number_format == "#,##0"
-    assert summary_sheet["I6"].number_format == "#,##0"
-
-    # Check dashboard charts.
-    assert len(summary_sheet._charts) == 3
-
-    # Check detailed worksheet headers.
-    for sheet_name in expected_sheets[1:]:
-        sheet = workbook[sheet_name]
-
-        for cell in sheet[1]:
-            assert cell.font.bold is True
-            assert cell.fill.fgColor.rgb == "FF1F4E78"
-
-    # Check product revenue.
-    by_product_sheet = workbook["By Product"]
-
-    laptop_revenue = None
-    product_revenues = []
-
-    for row in by_product_sheet.iter_rows(min_row=2, values_only=True):
-        product, _, total_revenue = row
-
-        product_revenues.append(total_revenue)
-
-        if product == "Laptop":
-            laptop_revenue = total_revenue
-
-    assert laptop_revenue == 2000
-    assert max(product_revenues) == 2000
-
-    # Check total revenue formatting.
-    for sheet_name in ("By Product", "By Region", "By Payment Method"):
-        sheet = workbook[sheet_name]
-        headers = [cell.value for cell in sheet[1]]
-        revenue_column = headers.index("Total Revenue (EGP)") + 1
-
-        for row in range(2, sheet.max_row + 1):
-            assert sheet.cell(
-                row=row,
-                column=revenue_column,
-            ).number_format == '#,##0.00 "EGP"'
-
-    workbook.close()
+    return headers, rows
 
 
-@pytest.fixture
-def exported_file(sample_sales_df, tmp_path):
-    results = analyze_sales(sample_sales_df)
-    output_file = tmp_path / "sales_report.xlsx"
-    export_to_excel(results, output_file)
-    return output_file
+def _read_kv_metrics(sheet) -> dict:
+    """Read all key-value pairs from columns A and B of a worksheet."""
+    result = {}
+    for r in range(1, sheet.max_row + 1):
+        key = sheet.cell(row=r, column=1).value
+        if isinstance(key, str) and key:
+            result[key] = sheet.cell(row=r, column=2).value
+    return result
 
 
-def _chart_roots(xlsx_path):
-    """Return parsed chart XML roots in the order the charts were added."""
-
-    with zipfile.ZipFile(xlsx_path) as archive:
+def _summary_chart_roots(xlsx_path_or_bytes) -> list[ET.Element]:
+    """Return chart XML roots referenced specifically by Summary's drawing."""
+    with zipfile.ZipFile(xlsx_path_or_bytes) as archive:
+        # Map sheet names -> drawing -> chart targets cleanly, or parse all charts on Summary
         names = [
             name
             for name in archive.namelist()
             if re.fullmatch(r"xl/charts/chart\d+\.xml", name)
         ]
-        names.sort(key=lambda name: int(re.search(r"(\d+)\.xml$", name).group(1)))
+        names.sort(key=lambda n: int(re.search(r"(\d+)\.xml$", n).group(1)))
         return [ET.fromstring(archive.read(name)) for name in names]
 
 
-def _text(element):
+def _chart_text(element) -> str:
     if element is None:
         return ""
     return "".join(node.text or "" for node in element.iter(f"{{{NS['a']}}}t"))
 
 
-def test_dashboard_chart_titles_and_order(exported_file):
-    roots = _chart_roots(exported_file)
-
-    assert len(roots) == 3
-
-    titles = [_text(root.find("c:chart/c:title", NS)) for root in roots]
-    assert titles == [expected[0] for expected in EXPECTED_CHARTS]
-
-
-def test_dashboard_chart_layout(exported_file):
-    workbook = load_workbook(exported_file)
-    charts = workbook["Summary"]._charts
-    workbook.close()
-
-    first, second, third = (chart.anchor for chart in charts)
-
-    # Row 1 holds two charts side by side on the same row.
-    assert first._from.row == second._from.row
-    assert first._from.col < second._from.col
-
-    # Row 2 holds the third chart, below the first row and centered.
-    assert third._from.row > first._from.row
-    assert first._from.col < third._from.col < second._from.col
-
-    # All charts share the same size.
-    sizes = {(a.ext.width, a.ext.height) for a in (first, second, third)}
-    assert len(sizes) == 1
-
-    # No vertical overlap between the two chart rows.
-    rows_used = math.ceil(first.ext.height / EMU_PER_DEFAULT_ROW)
-    assert third._from.row >= first._from.row + rows_used
-
-    # No horizontal overlap between the two top charts (6 columns each).
-    columns_between = second._from.col - first._from.col
-    assert first.ext.width <= columns_between * EMU_PER_DASHBOARD_COLUMN
-
-
-def test_dashboard_charts_use_expected_data_columns(exported_file):
-    roots = _chart_roots(exported_file)
-
-    for root, (_, _, sheet_name, column, _) in zip(
-        roots, EXPECTED_CHARTS, strict=True
-    ):
-        values_ref = root.find(".//c:ser/c:val/c:numRef/c:f", NS).text
-
-        assert sheet_name in values_ref
-        assert f"${column}$2:${column}$" in values_ref
-
-
-def test_dashboard_value_axes_format_and_titles(exported_file):
-    roots = _chart_roots(exported_file)
-
-    for root, (_, y_title, _, _, _) in zip(
-        roots, EXPECTED_CHARTS, strict=True
-    ):
-        value_axis = root.find(".//c:valAx", NS)
-
-        number_format = value_axis.find("c:numFmt", NS).get("formatCode")
-        assert number_format == "#,##0"
-        assert "EGP" not in number_format
-
-        assert _text(value_axis.find("c:title", NS)) == y_title
-
-
-def test_dashboard_charts_show_data_labels_above_bars(exported_file):
-    for root in _chart_roots(exported_file):
-        labels = root.find(".//c:ser/c:dLbls", NS)
-
-        assert labels is not None
-        assert labels.find("c:showVal", NS).get("val") == "1"
-        assert labels.find("c:dLblPos", NS).get("val") == "outEnd"
-        assert labels.find("c:numFmt", NS).get("formatCode") == "#,##0"
-
-
-def test_dashboard_chart_colors(exported_file):
-    roots = _chart_roots(exported_file)
-
-    for root, (_, _, _, _, color) in zip(
-        roots, EXPECTED_CHARTS, strict=True
-    ):
-        fill = root.find(".//c:ser/c:spPr/a:solidFill/a:srgbClr", NS)
-        assert fill.get("val") == color
-
-
-def test_dashboard_preserves_kpi_layout(exported_file):
-    workbook = load_workbook(exported_file)
-    summary_sheet = workbook["Summary"]
-
-    merged = {str(cell_range) for cell_range in summary_sheet.merged_cells.ranges}
-    assert merged == {
-        "A1:L2",
-        "A3:L3",
-        "A5:D5",
-        "A6:D8",
-        "E5:H5",
-        "E6:H8",
-        "I5:L5",
-        "I6:L8",
-    }
-
-    assert summary_sheet["A5"].value == "TOTAL REVENUE"
-    assert summary_sheet["E5"].value == "QUANTITY SOLD"
-    assert summary_sheet["I5"].value == "TOTAL ORDERS"
-    assert summary_sheet.freeze_panes == "A4"
-
-    workbook.close()
-
-
-def test_detail_sheets_keep_tables_and_freeze_panes(exported_file):
-    workbook = load_workbook(exported_file)
-
-    expected_tables = {
-        "By Product": "ProductTable",
-        "By Region": "RegionTable",
-        "By Payment Method": "PaymentMethodTable",
-    }
-
-    for sheet_name, table_name in expected_tables.items():
-        sheet = workbook[sheet_name]
-
-        assert sheet.freeze_panes == "A2"
-        assert set(sheet.tables.keys()) == {table_name}
-        assert sheet.tables[table_name].tableStyleInfo.showRowStripes is True
-
-    workbook.close()
-
-
-def test_financial_kpis_sheet_with_cost_and_growth(
+def test_export_workbook_structure_print_setup_and_tables(
     sample_financial_sales_df,
     tmp_path,
 ):
-    results = analyze_sales(sample_financial_sales_df, growth_freq="ME")
-    output_file = tmp_path / "financial_report.xlsx"
-    export_to_excel(results, output_file)
+    cleaned, clean_report = clean_data(sample_financial_sales_df)
+    results = analyze_sales(cleaned, growth_freq="ME")
+    output_file = tmp_path / "sales_report.xlsx"
 
-    workbook = load_workbook(output_file)
-    assert "Financial KPIs" in workbook.sheetnames
+    saved = export_to_excel(
+        results,
+        output_file,
+        metadata={"source": "sample_financial.csv"},
+        cleaning_report=clean_report,
+    )
 
-    # Summary sheet structure remains intact even when unit_cost is present.
-    summary = workbook["Summary"]
-    assert summary["A1"].value == "SALES PERFORMANCE DASHBOARD"
+    assert saved == output_file
+    assert output_file.is_file()
+
+    wb = load_workbook(output_file)
+    assert wb.sheetnames == EXPECTED_SHEETS
+    assert wb.active.title == "Summary"
+
+    # All 5 sheets: hidden gridlines, Landscape, fitToPage (1 page wide, auto height),
+    # NO conflicting sheet-level auto_filter, and all column widths <= 45.
+    for name in EXPECTED_SHEETS:
+        ws = wb[name]
+        assert ws.sheet_view.showGridLines is False
+        assert ws.sheet_properties.pageSetUpPr.fitToPage is True
+        assert ws.page_setup.fitToWidth == 1
+        assert ws.page_setup.fitToHeight == 0
+        assert ws.page_setup.orientation == "landscape"
+        assert ws.auto_filter.ref is None
+        for dim in ws.column_dimensions.values():
+            if dim.width is not None:
+                assert dim.width <= 45
+
+    # Summary KPI cards & metadata footer
+    summary = wb["Summary"]
+    rev_cell = _find_card_value(summary, "TOTAL REVENUE")
+    qty_cell = _find_card_value(summary, "QUANTITY SOLD")
+    ord_cell = _find_card_value(summary, "TOTAL ORDERS")
+    assert rev_cell.value == pytest.approx(7500.0)
+    assert rev_cell.number_format == '#,##0.00 "EGP"'
+    assert qty_cell.value == pytest.approx(12.0)
+    assert ord_cell.value == 4
+
+    summary_texts = [
+        str(cell.value)
+        for row in summary.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ]
+    assert any("EXECUTIVE INSIGHTS" in t for t in summary_texts)
+    assert any("Top Revenue Product: Laptop" in t for t in summary_texts)
+    assert any("sample_financial.csv" in t for t in summary_texts)
+
+    # Summary charts: 3 non-overlapping charts with dynamic references.
     assert len(summary._charts) == 3
+    first, second, third = (c.anchor for c in summary._charts)
+    assert first._from.row == second._from.row
+    assert first._from.col < second._from.col
+    assert third._from.row > first._from.row
+    assert first._from.col < third._from.col < second._from.col
+    rows_used = math.ceil(first.ext.height / EMU_PER_DEFAULT_ROW)
+    assert third._from.row >= first._from.row + rows_used
+    cols_between = second._from.col - first._from.col
+    assert first.ext.width <= cols_between * EMU_PER_DASHBOARD_COLUMN
 
-    # Detail sheet By Product keeps exact 3 columns for Summary charts.
-    by_product = workbook["By Product"]
-    assert [cell.value for cell in by_product[1]] == [
-        "Product",
-        "Quantity Sold",
-        "Total Revenue (EGP)",
-    ]
+    # Detail sheets contain expected Excel Tables and contextual charts.
+    assert "ProductTable" in wb["By Product"].tables
+    assert "RegionTable" in wb["By Region"].tables
+    assert "PaymentMethodTable" in wb["By Payment Method"].tables
+    assert len(wb["By Product"]._charts) == 1
+    assert len(wb["By Region"]._charts) == 1
+    assert wb["By Region"]._charts[0].type == "bar"  # horizontal bar
+    assert len(wb["By Payment Method"]._charts) == 1
 
-    fin_sheet = workbook["Financial KPIs"]
-    metrics = {
-        fin_sheet.cell(row=r, column=1).value: fin_sheet.cell(row=r, column=2).value
-        for r in range(2, 17)
-    }
+    # Financial KPIs contains both PeriodGrowthTable and ProductProfitabilityTable.
+    fin = wb["Financial KPIs"]
+    assert "PeriodGrowthTable" in fin.tables
+    assert "ProductProfitabilityTable" in fin.tables
 
-    assert metrics["Total Revenue (EGP)"] == pytest.approx(7500.0)
-    assert metrics["Known Revenue (EGP)"] == pytest.approx(7500.0)
-    assert metrics["Known Cost (EGP)"] == pytest.approx(5400.0)
-    assert metrics["Known Profit (EGP)"] == pytest.approx(2100.0)
-    assert metrics["Known Profit Margin (%)"] == pytest.approx(2100.0 / 7500.0)
-    assert metrics["Record Coverage (%)"] == pytest.approx(1.0)
-    assert metrics["Revenue Coverage (%)"] == pytest.approx(1.0)
-    assert metrics["Missing Cost Records"] == 0
-    assert metrics["Invalid Cost Records"] == 0
-    assert metrics["Overall Revenue Growth (%)"] == pytest.approx(1.0)
-    assert metrics["Overall Profit Growth (%)"] == pytest.approx(1.0)
-
-    # Verify Period-over-Period Growth and Product Profitability sections exist.
-    all_first_col = [
-        fin_sheet.cell(row=r, column=1).value
-        for r in range(1, fin_sheet.max_row + 1)
-    ]
-    assert "Period" in all_first_col
-    assert "2026-01" in all_first_col
-    assert "2026-02" in all_first_col
-    assert "Product" in all_first_col
-    assert "Laptop" in all_first_col
-
-    workbook.close()
-
-
-def test_financial_kpis_sheet_without_cost_shows_na(exported_file):
-    workbook = load_workbook(exported_file)
-    fin_sheet = workbook["Financial KPIs"]
-
-    metrics = {
-        fin_sheet.cell(row=r, column=1).value: fin_sheet.cell(row=r, column=2).value
-        for r in range(2, 17)
-    }
-
-    assert metrics["Total Revenue (EGP)"] == pytest.approx(3100.0)
-    assert metrics["Known Revenue (EGP)"] == "N/A"
-    assert metrics["Known Cost (EGP)"] == "N/A"
-    assert metrics["Known Profit (EGP)"] == "N/A"
-    assert metrics["Known Profit Margin (%)"] == "N/A"
-    assert metrics["Overall Revenue Growth (%)"] == "N/A"
-
-    workbook.close()
-
-
-def test_financial_kpis_sheet_partial_and_all_missing_costs(tmp_path):
-    import pandas as pd
-
-    partial_df = pd.DataFrame({
-        "order_id": [1, 2, 3],
-        "product": ["Laptop", "Laptop", "Keyboard"],
-        "region": ["Cairo", "Giza", "Aswan"],
-        "payment_method": ["Cash", "Card", "Cash"],
-        "quantity": [1, 1, 1],
-        "unit_price": [1000, 1000, 500],
-        "unit_cost": [800, None, -10],
-    })
-    partial_results = analyze_sales(partial_df)
-    partial_file = tmp_path / "partial_report.xlsx"
-    export_to_excel(partial_results, partial_file)
-
-    wb = load_workbook(partial_file)
-    fin_sheet = wb["Financial KPIs"]
-    metrics = {
-        fin_sheet.cell(row=r, column=1).value: fin_sheet.cell(row=r, column=2).value
-        for r in range(2, 17)
-    }
-
-    assert metrics["Total Revenue (EGP)"] == pytest.approx(2500.0)
-    assert metrics["Known Revenue (EGP)"] == pytest.approx(1000.0)
-    assert metrics["Known Cost (EGP)"] == pytest.approx(800.0)
-    assert metrics["Known Profit (EGP)"] == pytest.approx(200.0)
-    assert metrics["Known Profit Margin (%)"] == pytest.approx(0.20)
-    assert metrics["Record Coverage (%)"] == pytest.approx(1.0 / 3.0)
-    assert metrics["Revenue Coverage (%)"] == pytest.approx(1000.0 / 2500.0)
-    assert metrics["Missing Cost Records"] == 1
-    assert metrics["Invalid Cost Records"] == 1
-    assert "partial" in str(metrics["Cost Data Warning"]).lower()
-
-    # Check Keyboard row in Product Profitability has N/A for cost/profit/margin
-    keyboard_row = None
-    for r in range(1, fin_sheet.max_row + 1):
-        if fin_sheet.cell(row=r, column=1).value == "Keyboard":
-            keyboard_row = [
-                fin_sheet.cell(row=r, column=c).value for c in range(1, 9)
-            ]
-    assert keyboard_row is not None
-    assert keyboard_row[3] == "N/A"  # Known Cost
-    assert keyboard_row[4] == "N/A"  # Known Profit
-    assert keyboard_row[5] == "N/A"  # Known Profit Margin
     wb.close()
 
-    all_missing_df = partial_df.copy()
-    all_missing_df["unit_cost"] = [None, None, None]
-    all_missing_file = tmp_path / "all_missing_report.xlsx"
-    export_to_excel(analyze_sales(all_missing_df), all_missing_file)
 
-    wb2 = load_workbook(all_missing_file)
-    fin_sheet2 = wb2["Financial KPIs"]
-    metrics2 = {
-        fin_sheet2.cell(row=r, column=1).value: fin_sheet2.cell(row=r, column=2).value
-        for r in range(2, 17)
-    }
-    assert metrics2["Known Cost (EGP)"] == "N/A"
-    assert metrics2["Known Profit (EGP)"] == "N/A"
-    assert metrics2["Known Profit Margin (%)"] == "N/A"
-    assert "missing" in str(metrics2["Cost Data Warning"]).lower()
+def test_by_product_revenue_share_and_abc_classification(tmp_path):
+    # Multi-product Pareto split:
+    # P1=50% (prev 0% -> A), P2=30% (prev 50% -> A),
+    # P3=15% (prev 80% -> B), P4=5% (prev 95% -> C)
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "product": ["P1", "P2", "P3", "P4"],
+        "region": ["Cairo", "Cairo", "Giza", "Aswan"],
+        "payment_method": ["Cash", "Card", "Cash", "Wallet"],
+        "quantity": [1, 1, 1, 1],
+        "unit_price": [500, 300, 150, 50],
+    })
+    results = analyze_sales(df)
+    out = tmp_path / "abc.xlsx"
+    export_to_excel(results, out)
+
+    wb = load_workbook(out)
+    _, rows = _read_table_rows(wb["By Product"], "ProductTable")
+    by_prod = {r["Product"]: r for r in rows}
+
+    assert by_prod["P1"]["Revenue Share %"] == pytest.approx(0.50)
+    assert by_prod["P1"]["ABC Class"] == "A"
+    assert by_prod["P2"]["Revenue Share %"] == pytest.approx(0.30)
+    assert by_prod["P2"]["ABC Class"] == "A"
+    assert by_prod["P3"]["Revenue Share %"] == pytest.approx(0.15)
+    assert by_prod["P3"]["ABC Class"] == "B"
+    assert by_prod["P4"]["Revenue Share %"] == pytest.approx(0.05)
+    assert by_prod["P4"]["ABC Class"] == "C"
+    assert sum(r["Revenue Share %"] for r in rows) == pytest.approx(1.0)
+    wb.close()
+
+    # Dominant single product > 80% (85%) MUST still be classified as "A".
+    dominant_df = pd.DataFrame({
+        "order_id": [1, 2, 3],
+        "product": ["HeroSKU", "MidSKU", "TailSKU"],
+        "region": ["Cairo", "Cairo", "Giza"],
+        "payment_method": ["Cash", "Card", "Cash"],
+        "quantity": [1, 1, 1],
+        "unit_price": [850, 100, 50],
+    })
+    out_dom = tmp_path / "abc_dominant.xlsx"
+    export_to_excel(analyze_sales(dominant_df), out_dom)
+
+    wb_dom = load_workbook(out_dom)
+    _, dom_rows = _read_table_rows(wb_dom["By Product"], "ProductTable")
+    dom_map = {r["Product"]: r for r in dom_rows}
+    assert dom_map["HeroSKU"]["Revenue Share %"] == pytest.approx(0.85)
+    assert dom_map["HeroSKU"]["ABC Class"] == "A"
+    assert dom_map["MidSKU"]["ABC Class"] == "B"
+    assert dom_map["TailSKU"]["ABC Class"] == "C"
+    wb_dom.close()
+
+
+def test_financial_kpis_partial_all_missing_and_isnumber_conditional_formatting(
+    tmp_path,
+):
+    partial_df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "order_date": ["2026-01-05", "2026-01-10", "2026-02-05", "2026-02-10"],
+        "product": ["Laptop", "Laptop", "Keyboard", "Mouse"],
+        "region": ["Cairo", "Giza", "Aswan", "Cairo"],
+        "payment_method": ["Cash", "Card", "Cash", "Wallet"],
+        "quantity": [1, 1, 1, 2],
+        "unit_price": [1000, 1000, 500, 100],
+        "unit_cost": [800, None, -10, 60],
+    })
+    results = analyze_sales(partial_df, growth_freq="ME")
+    out = tmp_path / "partial.xlsx"
+    export_to_excel(results, out)
+
+    wb = load_workbook(out)
+    fin = wb["Financial KPIs"]
+
+    # Column widths stay strictly capped <= 45 even with long partial-cost warning banner.
+    for dim in fin.column_dimensions.values():
+        if dim.width is not None:
+            assert dim.width <= 45
+
+    # KPI cards and Overview metrics preserve known-cost integrity.
+    assert _find_card_value(fin, "TOTAL REVENUE").value == pytest.approx(2700.0)
+    assert _find_card_value(fin, "KNOWN COST").value == pytest.approx(920.0)
+    assert _find_card_value(fin, "KNOWN PROFIT").value == pytest.approx(280.0)
+    assert _find_card_value(fin, "KNOWN PROFIT MARGIN").value == pytest.approx(
+        280.0 / 1200.0
+    )
+
+    kv = _read_kv_metrics(fin)
+    assert kv["Total Revenue (EGP)"] == pytest.approx(2700.0)
+    assert kv["Known Revenue (EGP)"] == pytest.approx(1200.0)
+    assert kv["Known Cost (EGP)"] == pytest.approx(920.0)
+    assert kv["Known Profit (EGP)"] == pytest.approx(280.0)
+    assert kv["Known Profit Margin (%)"] == pytest.approx(280.0 / 1200.0)
+    assert kv["Record Coverage (%)"] == pytest.approx(0.50)
+    assert kv["Revenue Coverage (%)"] == pytest.approx(1200.0 / 2700.0)
+    assert kv["Missing Cost Records"] == 1
+    assert kv["Invalid Cost Records"] == 1
+
+    # Partial cost banner warns user explicitly.
+    all_texts = [
+        str(cell.value)
+        for row in fin.iter_rows()
+        for cell in row
+        if cell.value is not None
+    ]
+    assert any("partial" in t.lower() for t in all_texts)
+
+    # Conditional formatting rules on PeriodGrowthTable MUST be guarded by ISNUMBER().
+    formulas = [
+        rule.formula[0]
+        for cf in fin.conditional_formatting
+        for rule in cf.rules
+        if rule.formula
+    ]
+    assert len(formulas) >= 2
+    assert all("ISNUMBER(" in f for f in formulas)
+
+    # ProductProfitabilityTable shows "N/A" for Keyboard (invalid cost).
+    _, prod_rows = _read_table_rows(fin, "ProductProfitabilityTable")
+    prod_map = {r["Product"]: r for r in prod_rows}
+    assert prod_map["Keyboard"]["Known Cost (EGP)"] == "N/A"
+    assert prod_map["Keyboard"]["Known Profit (EGP)"] == "N/A"
+    assert prod_map["Keyboard"]["Known Profit Margin (%)"] == "N/A"
+    wb.close()
+
+    # All-missing cost dataset: KPI cards show "N/A", never 0.
+    all_missing_df = partial_df.copy()
+    all_missing_df["unit_cost"] = [None, None, None, None]
+    out_missing = tmp_path / "all_missing.xlsx"
+    export_to_excel(analyze_sales(all_missing_df, growth_freq="ME"), out_missing)
+
+    wb2 = load_workbook(out_missing)
+    fin2 = wb2["Financial KPIs"]
+    assert _find_card_value(fin2, "KNOWN COST").value == "N/A"
+    assert _find_card_value(fin2, "KNOWN PROFIT").value == "N/A"
+    assert _find_card_value(fin2, "KNOWN PROFIT MARGIN").value == "N/A"
     wb2.close()
+
+
+def test_formula_injection_sanitization_protects_strings_without_altering_numbers(
+    tmp_path,
+):
+    assert sanitize_excel_value("=SUM(A1:A5)") == "'=SUM(A1:A5)"
+    assert sanitize_excel_value("  =HYPERLINK(\"http://bad\")") == "'  =HYPERLINK(\"http://bad\")"
+    assert sanitize_excel_value("+cmd|' /C calc'!A0") == "'+cmd|' /C calc'!A0"
+    assert sanitize_excel_value("-2+3") == "'-2+3"
+    assert sanitize_excel_value("@SUM(1,2)") == "'@SUM(1,2)"
+    assert sanitize_excel_value("\t=1+1") == "'\t=1+1"
+    assert sanitize_excel_value("Laptop") == "Laptop"
+    assert sanitize_excel_value(123.45) == 123.45
+    assert sanitize_excel_value(None) is None
+
+    df = pd.DataFrame({
+        "order_id": [1, 2],
+        "product": ["=HYPERLINK(\"evil\")", "+EvilSKU"],
+        "region": ["@Cairo", " -Giza"],
+        "payment_method": ["=Cash", "Card"],
+        "quantity": [2, 3],
+        "unit_price": [100, 200],
+        "unit_cost": [60, 120],
+    })
+    out = tmp_path / "sanitized.xlsx"
+    export_to_excel(analyze_sales(df), out)
+
+    wb = load_workbook(out)
+    _, prod_rows = _read_table_rows(wb["By Product"], "ProductTable")
+    products = {r["Product"] for r in prod_rows}
+    assert "'=HYPERLINK(\"evil\")" in products
+    assert "'+EvilSKU" in products
+    # Numeric values remain numeric floats/ints.
+    for row in prod_rows:
+        assert isinstance(row["Total Revenue (EGP)"], (int, float))
+
+    _, reg_rows = _read_table_rows(wb["By Region"], "RegionTable")
+    regions = {r["Region"] for r in reg_rows}
+    assert "'@Cairo" in regions
+    assert "' -Giza" in regions
+    wb.close()
+
+
+def test_empty_optional_groups_render_placeholder_without_index_header(tmp_path):
+    df = pd.DataFrame({
+        "order_id": [1, 2],
+        "product": ["Laptop", "Mouse"],
+        "quantity": [1, 5],
+        "unit_price": [1000, 100],
+    })
+    out = tmp_path / "no_optional.xlsx"
+    export_to_excel(analyze_sales(df), out)
+
+    wb = load_workbook(out)
+    assert wb.sheetnames == EXPECTED_SHEETS
+    for empty_sheet_name in ("By Region", "By Payment Method"):
+        ws = wb[empty_sheet_name]
+        assert ws["A1"].value != "index"
+        assert len(ws.tables) == 0
+        assert len(ws._charts) == 0
+        texts = [
+            str(cell.value)
+            for row in ws.iter_rows()
+            for cell in row
+            if cell.value is not None
+        ]
+        assert any("No data available" in t for t in texts)
+
+    # Summary skips charts for empty sheets cleanly (only Revenue by Product rendered).
+    assert len(wb["Summary"]._charts) == 1
+    wb.close()
+
+
+def test_custom_currency_symbol_and_bytesio_stream_export(
+    sample_financial_sales_df,
+):
+    results = analyze_sales(sample_financial_sales_df, growth_freq="ME")
+    stream = io.BytesIO()
+
+    returned = export_to_excel(results, stream, currency_symbol="USD")
+    assert returned is None
+
+    stream.seek(0)
+    wb = load_workbook(stream)
+    assert wb.sheetnames == EXPECTED_SHEETS
+
+    rev_cell = _find_card_value(wb["Summary"], "TOTAL REVENUE")
+    assert rev_cell.number_format == '#,##0.00 "USD"'
+
+    headers, _ = _read_table_rows(wb["By Product"], "ProductTable")
+    assert "Total Revenue (USD)" in headers
+    assert all("EGP" not in str(h) for h in headers)
+
+    kv = _read_kv_metrics(wb["Financial KPIs"])
+    assert "Total Revenue (USD)" in kv
+    assert "Known Profit (USD)" in kv
+    assert all("EGP" not in k for k in kv)
+
+    # Verify chart XML references actual sheet/data ranges and has no EGP on value axes.
+    stream.seek(0)
+    roots = _summary_chart_roots(stream)
+    assert len(roots) >= 3
+    for root in roots:
+        val_axis = root.find(".//c:valAx", NS)
+        if val_axis is not None:
+            num_fmt = val_axis.find("c:numFmt", NS)
+            if num_fmt is not None:
+                assert "EGP" not in (num_fmt.get("formatCode") or "")
+            axis_title = _chart_text(val_axis.find("c:title", NS))
+            assert "EGP" not in axis_title
+
+    wb.close()

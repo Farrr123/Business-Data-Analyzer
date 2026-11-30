@@ -70,6 +70,14 @@ def print_cleaning_report(cleaning_report: dict) -> None:
     if cleaning_report.get("duplicates_removed"):
         print(f"Duplicates removed: {cleaning_report['duplicates_removed']}")
 
+    if cleaning_report.get("potential_returns_count"):
+        print(
+            f"Potential returns quarantined: "
+            f"{cleaning_report['potential_returns_count']}"
+        )
+    if cleaning_report.get("potential_returns_warning"):
+        print(cleaning_report["potential_returns_warning"])
+
     print(f"Outlier rows detected: {cleaning_report['total_outlier_rows']}")
 
 
@@ -174,6 +182,16 @@ def print_analysis_summary(results: dict) -> None:
     aov = results.get("average_order_value")
     if aov is not None:
         print(f"Average Order Value: {aov:,.2f}")
+
+    missing_order_ids = results.get("missing_order_id_records", 0)
+    unlinked_rev = results.get(
+        "unlinked_revenue",
+        financial_kpis.get("unlinked_revenue", 0.0),
+    )
+    if missing_order_ids:
+        print(f"Missing Order ID Records: {missing_order_ids}")
+    if unlinked_rev:
+        print(f"Unlinked Revenue: {_format_currency(unlinked_rev)}")
 
     growth = results.get("growth_rates") or {}
     if growth.get("periods_count", 0) >= 2:

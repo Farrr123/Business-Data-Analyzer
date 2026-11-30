@@ -7,6 +7,7 @@ from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook.workbook import Workbook
+from openpyxl.worksheet.pagebreak import Break
 
 from analyzer.excel.layout import TableBounds, autosize_columns
 from analyzer.excel.security import sanitize_excel_value
@@ -385,8 +386,10 @@ def build_financial_kpis_sheet(
         row += 1
 
     # Section 2: Period-over-Period Growth (independent Excel Table + ISNUMBER CF).
+    has_period_section = False
     period_summary = growth.get("period_summary")
     if isinstance(period_summary, pd.DataFrame) and not period_summary.empty:
+        has_period_section = True
         row += 1
         has_profit_cols = (
             "known_profit" in period_summary.columns
@@ -514,6 +517,8 @@ def build_financial_kpis_sheet(
         and required_profit_cols.issubset(by_product.columns)
     ):
         row += 1
+        if has_period_section:
+            sheet.row_breaks.append(Break(id=row - 1))
         profit_headers = [
             "Product",
             currency_header("Total Revenue", currency_symbol),

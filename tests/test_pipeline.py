@@ -194,3 +194,86 @@ def test_pipeline_explicit_excel_path_only_writes_excel(
     assert result.excel_path == excel_target
     assert Path(excel_target).is_file()
     assert result.chart_paths == []
+
+
+def test_pipeline_dirty_arabic_cp1256_end_to_end_integration(tmp_path):
+    from openpyxl import load_workbook
+
+    # Dirty Arabic cp1256 CSV with:
+    # - Formatted currency ("1,250.50 EGP", "$500")
+    # - DD/MM/YYYY dates (dayfirst=True)
+    # - Multi-line invoice (order 201 has 2 distinct products)
+    # - Missing order_id (row dropped by drop strategy)
+    # - Negative-quantity potential return (order 203 quarantined)
+    # - Partial unit_cost (missing on one valid row)
+    # - Formula-injection product name ("=SUM(A1:A5)")
+    csv_text = (
+        "order_id,order_date,product,region,payment_method,quantity,unit_price,unit_cost\n"
+        "201,25/01/2026,لابتوب أعمال,القاهرة,بطاقة,1,\"1,250.50 EGP\",800 EGP\n"
+        "201,25/01/2026,=SUM(A1:A5),القاهرة,بطاقة,2,$500,\n"
+        "202,28/01/2026,شاشة عرض,الجيزة,نقدي,1,2000,1500\n"
+        "203,29/01/2026,لابتوب أعمال,القاهرة,نقدي,-1,1250.50,800\n"
+        ",30/01/2026,ماوس,أسوان,نقدي,3,100,60\n"
+    )
+    csv_path = tmp_path / "dirty_arabic.csv"
+    raw_bytes = csv_text.encode("cp1256")
+    csv_path.write_bytes(raw_bytes)
+
+    charts_before = (
+        {p.name: p.stat().st_mtime_ns for p in CHARTS_DIR.glob("*.png")}
+        if CHARTS_DIR.exists()
+        else {}
+    )
+    excel_global = EXPORTS_DIR / "sales_report.xlsx"
+    excel_mtime_before = (
+        excel_global.stat().st_mtime_ns if excel_global.exists() else None
+    )
+
+    out_dir = tmp_path / "arabic_out"
+    config = AnalysisConfig(
+        dayfirst=True,
+        decimal_separator=".",
+        growth_freq="D",
+        generate_charts=True,
+        export_excel=True,
+    )
+
+    with pytest.warns(UserWarning, match="cp1256"):
+        result = run_pipeline(csv_path, config=config, output_dir=out_dir)
+
+    assert result.status == "success"
+    assert result.cleaning_report is not None
+    assert result.cleaning_report["potential_returns_count"] == 1
+    assert result.analysis_results is not None
+    # Surviving rows: order 201 (1250.50 + 1000.0) + order 202 (2000.0) = 4250.50
+    assert result.analysis_results["total_revenue"] == pytest.approx(4250.50)
+    assert result.analysis_results["total_orders"] == 2
+    assert result.analysis_results["is_partial_cost_data"] is True
+    assert result.excel_path is not None and result.excel_path.is_file()
+    assert len(result.chart_paths) == 6
+    assert all(p.parent == out_dir / "charts" for p in result.chart_paths)
+
+    # Verify formula injection was sanitized inside the exported workbook.
+    wb = load_workbook(result.excel_path)
+    prod_sheet = wb["By Product"]
+    prod_values = [
+        cell.value for row in prod_sheet.iter_rows() for cell in row
+    ]
+    assert "'=SUM(A1:A5)" in prod_values
+    assert "=SUM(A1:A5)" not in prod_values
+    wb.close()
+
+    # Verify raw CSV file bytes on disk were NOT modified.
+    assert csv_path.read_bytes() == raw_bytes
+
+    # Verify global directories were NOT modified.
+    charts_after = (
+        {p.name: p.stat().st_mtime_ns for p in CHARTS_DIR.glob("*.png")}
+        if CHARTS_DIR.exists()
+        else {}
+    )
+    assert charts_after == charts_before
+    excel_mtime_after = (
+        excel_global.stat().st_mtime_ns if excel_global.exists() else None
+    )
+    assert excel_mtime_after == excel_mtime_before

@@ -114,7 +114,7 @@ def test_export_workbook_structure_print_setup_and_tables(
         assert ws.sheet_view.showGridLines is False
         assert ws.sheet_properties.pageSetUpPr.fitToPage is True
         assert ws.page_setup.fitToWidth == 1
-        assert ws.page_setup.fitToHeight == 0
+        assert ws.page_setup.fitToHeight == (1 if name == "Summary" else 0)
         assert ws.page_setup.orientation == "landscape"
         assert ws.auto_filter.ref is None
         for dim in ws.column_dimensions.values():
@@ -417,4 +417,93 @@ def test_custom_currency_symbol_and_bytesio_stream_export(
             axis_title = _chart_text(val_axis.find("c:title", NS))
             assert "EGP" not in axis_title
 
+    wb.close()
+
+
+def test_dashboard_charts_axes_labels_and_freeze_panes(
+    sample_financial_sales_df,
+    tmp_path,
+):
+    results = analyze_sales(sample_financial_sales_df, growth_freq="ME")
+    out = tmp_path / "charts_qa.xlsx"
+    export_to_excel(results, out)
+
+    wb = load_workbook(out)
+    # Verify freeze_panes on every sheet.
+    assert wb["Summary"].freeze_panes == "A4"
+    assert wb["Financial KPIs"].freeze_panes == "A4"
+    for detail_name in ("By Product", "By Region", "By Payment Method"):
+        assert wb[detail_name].freeze_panes is not None
+        assert wb[detail_name].freeze_panes.startswith("A")
+    wb.close()
+
+    # Verify chart XML: data labels enabled and clean axis ticks (no repeated currency).
+    roots = _summary_chart_roots(out)
+    assert len(roots) >= 3
+    charts_with_labels = 0
+    for root in roots:
+        val_axis = root.find(".//c:valAx", NS)
+        if val_axis is not None:
+            fmt = val_axis.find("c:numFmt", NS)
+            if fmt is not None:
+                code = fmt.get("formatCode") or ""
+                assert "EGP" not in code
+        dlbls = root.find(".//c:ser/c:dLbls", NS)
+        if dlbls is not None and dlbls.find("c:showVal", NS) is not None:
+            if dlbls.find("c:showVal", NS).get("val") == "1":
+                charts_with_labels += 1
+    assert charts_with_labels >= 3
+
+
+def test_high_cardinality_and_long_arabic_names_stress_export(tmp_path):
+    # 55 products with long Arabic names, formula-like prefixes, and partial costs.
+    n_products = 55
+    products = [
+        f"منتج تجريبي عربي طويل جداً لاختبار عرض الأعمدة رقم {i:02d}"
+        if i % 10 != 0
+        else f"=منتج_خطير_{i:02d}"
+        for i in range(n_products)
+    ]
+    regions = [
+        "محافظة القاهرة الكبرى - قطاع شرق",
+        "محافظة الإسكندرية - قطاع الساحل الشمالي",
+        "محافظة الجيزة - المنطقة الصناعية",
+    ]
+    payments = ["بطاقة ائتمان بنكية دولية", "تحويل بنكي فوري", "نقدي عند الاستلام"]
+
+    df = pd.DataFrame({
+        "order_id": list(range(1, n_products + 1)),
+        "order_date": pd.date_range("2026-01-01", periods=n_products, freq="D"),
+        "product": products,
+        "region": [regions[i % len(regions)] for i in range(n_products)],
+        "payment_method": [payments[i % len(payments)] for i in range(n_products)],
+        "quantity": [(i % 5) + 1 for i in range(n_products)],
+        "unit_price": [100.0 * (i + 1) for i in range(n_products)],
+        "unit_cost": [
+            None if i % 7 == 0 else 60.0 * (i + 1) for i in range(n_products)
+        ],
+    })
+
+    results = analyze_sales(df, growth_freq="W")
+    out = tmp_path / "stress_arabic_55.xlsx"
+    export_to_excel(results, out)
+
+    wb = load_workbook(out)
+    assert wb.sheetnames == EXPECTED_SHEETS
+
+    # Strict width cap <= 45 across every column of every sheet.
+    for name in EXPECTED_SHEETS:
+        ws = wb[name]
+        for dim in ws.column_dimensions.values():
+            if dim.width is not None:
+                assert dim.width <= 45
+
+    _, prod_rows = _read_table_rows(wb["By Product"], "ProductTable")
+    assert len(prod_rows) == n_products
+    # Formula-like Arabic product names must be sanitized with leading apostrophe.
+    sanitized_names = [
+        r["Product"] for r in prod_rows if "منتج_خطير" in str(r["Product"])
+    ]
+    assert len(sanitized_names) == 6
+    assert all(str(name).startswith("'") for name in sanitized_names)
     wb.close()

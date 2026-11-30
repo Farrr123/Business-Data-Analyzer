@@ -17,3 +17,4 @@ data/processed/*.csv
 reports/exports/*.xlsx
 reports/exports/.~lock.*
 reports/charts/*.png
+reports/preview/

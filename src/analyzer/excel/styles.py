@@ -306,11 +306,12 @@ def configure_print_layout(
     *,
     freeze_cell: str = "A4",
     landscape: bool = True,
+    fit_to_height: int = 0,
 ) -> None:
-    """Apply consistent gridline hiding, pane freeze, and fit-to-1-page-wide setup."""
+    """Apply consistent gridline hiding, pane freeze, and fit-to-page setup."""
     sheet.sheet_view.showGridLines = False
     sheet.freeze_panes = freeze_cell
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_setup.fitToWidth = 1
-    sheet.page_setup.fitToHeight = 0
+    sheet.page_setup.fitToHeight = fit_to_height
     sheet.page_setup.orientation = "landscape" if landscape else "portrait"

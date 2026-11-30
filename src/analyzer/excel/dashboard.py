@@ -1,5 +1,6 @@
 """Executive Summary dashboard builder driven dynamically by TableBounds."""
 
+import math
 from datetime import UTC, datetime
 
 import pandas as pd
@@ -362,6 +363,7 @@ def build_summary_dashboard(
 
     for i in range(0, len(footer_items), 3):
         chunk = footer_items[i : i + 3]
+        max_lines = 1
         for j, (lbl, val) in enumerate(chunk):
             c_start = j * 4 + 1
             sheet.merge_cells(
@@ -386,15 +388,22 @@ def build_summary_dashboard(
             vcell = sheet.cell(row=footer_row, column=c_start + 2, value=val)
             vcell.font = Font(name=FONT_FAMILY, size=9, color=TEXT_DARK)
             vcell.fill = PatternFill("solid", fgColor=CARD_BG)
-            vcell.alignment = Alignment(horizontal="left", vertical="center")
+            vcell.alignment = Alignment(
+                horizontal="left", vertical="center", wrap_text=True
+            )
+            val_lines = max(1, math.ceil(len(str(val)) / 26))
+            if val_lines > max_lines:
+                max_lines = val_lines
 
             for c in range(c_start, c_start + 4):
                 sheet.cell(row=footer_row, column=c).border = border
-        sheet.row_dimensions[footer_row].height = 20
+        sheet.row_dimensions[footer_row].height = max(20, max_lines * 14 + 6)
         footer_row += 1
 
     # Fixed 12-column dashboard grid (width 13 each => 6 cols per chart, <= 45).
     for col_idx in range(1, 13):
         sheet.column_dimensions[get_column_letter(col_idx)].width = 13
 
-    configure_print_layout(sheet, freeze_cell="A4", landscape=True)
+    configure_print_layout(
+        sheet, freeze_cell="A4", landscape=True, fit_to_height=1
+    )

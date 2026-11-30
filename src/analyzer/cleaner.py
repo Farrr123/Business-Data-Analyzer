@@ -1,13 +1,17 @@
 """Data cleaning and NumPy-based outlier detection utilities."""
 
+import logging
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from analyzer.config import (
+    DEFAULT_DAYFIRST,
+    DEFAULT_DECIMAL_SEPARATOR,
     DEFAULT_DROP_DUPLICATES,
     DEFAULT_IQR_MULTIPLIER,
+    DEFAULT_MAD_THRESHOLD,
     DEFAULT_MISSING_STRATEGY,
     DEFAULT_OUTLIER_ACTION,
     DEFAULT_OUTLIER_COLUMNS,
@@ -17,14 +21,22 @@ from analyzer.config import (
     DEFAULT_OUTLIER_MODE,
     DEFAULT_ZSCORE_THRESHOLD,
 )
+from analyzer.validator import (
+    SUPPORTED_DECIMAL_SEPARATORS,
+    normalize_numeric_series,
+)
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_MISSING_STRATEGIES = {"drop", "median", "mean"}
-SUPPORTED_OUTLIER_METHODS = {"iqr", "zscore"}
+SUPPORTED_OUTLIER_METHODS = {"iqr", "zscore", "mad"}
 SUPPORTED_OUTLIER_ACTIONS = {"flag", "cap", "remove"}
 SUPPORTED_OUTLIER_MODES = {"global", "grouped"}
 
 POSITIVE_NUMERIC_COLUMNS = ("quantity", "unit_price")
 NON_NEGATIVE_NUMERIC_COLUMNS = ("unit_cost", "cost")
+
+_MAD_SCALE_FACTOR = 0.6745
 
 
 def _validate_positive_finite_number(value: object, name: str) -> float:
@@ -45,15 +57,18 @@ def detect_outliers_mask(
     method: str = DEFAULT_OUTLIER_METHOD,
     iqr_multiplier: float = DEFAULT_IQR_MULTIPLIER,
     zscore_threshold: float = DEFAULT_ZSCORE_THRESHOLD,
+    mad_threshold: float = DEFAULT_MAD_THRESHOLD,
 ) -> tuple[np.ndarray, float | None, float | None]:
     """
-    Identify outliers in a 1D numeric array using IQR or Z-Score.
+    Identify outliers in a 1D numeric array using IQR, Z-Score, or MAD
+    (Modified Z-Score).
 
     Args:
         values: 1D numeric sequence.
-        method: Outlier detection method ("iqr" or "zscore").
+        method: Outlier detection method ("iqr", "zscore", or "mad").
         iqr_multiplier: Multiplier for the interquartile range (IQR method).
         zscore_threshold: Absolute Z-Score threshold (Z-Score method).
+        mad_threshold: Absolute Modified Z-Score threshold (MAD method).
 
     Returns:
         A tuple of (boolean_outlier_mask, lower_bound, upper_bound).
@@ -69,6 +84,9 @@ def detect_outliers_mask(
     )
     zscore_threshold = _validate_positive_finite_number(
         zscore_threshold, "zscore_threshold"
+    )
+    mad_threshold = _validate_positive_finite_number(
+        mad_threshold, "mad_threshold"
     )
 
     arr = np.asarray(values, dtype=np.float64)
@@ -91,6 +109,20 @@ def detect_outliers_mask(
             return np.zeros(arr.shape, dtype=bool), lower, upper
 
         mask = finite_mask & ((arr < lower) | (arr > upper))
+        return mask, lower, upper
+
+    if method == "mad":
+        median = float(np.median(finite_values))
+        mad = float(np.median(np.abs(finite_values - median)))
+
+        if mad == 0.0:
+            return np.zeros(arr.shape, dtype=bool), median, median
+
+        half_width = (mad_threshold * mad) / _MAD_SCALE_FACTOR
+        lower = float(median - half_width)
+        upper = float(median + half_width)
+        modified_z = (_MAD_SCALE_FACTOR * np.abs(arr - median)) / mad
+        mask = finite_mask & (modified_z > mad_threshold)
         return mask, lower, upper
 
     # Z-Score method
@@ -127,6 +159,7 @@ def _validate_outlier_parameters(
     group_by: str | None,
     iqr_multiplier: float,
     zscore_threshold: float,
+    mad_threshold: float = DEFAULT_MAD_THRESHOLD,
     min_sample_size: int,
     columns: pd.Index | None = None,
 ) -> None:
@@ -145,6 +178,7 @@ def _validate_outlier_parameters(
 
     _validate_positive_finite_number(iqr_multiplier, "iqr_multiplier")
     _validate_positive_finite_number(zscore_threshold, "zscore_threshold")
+    _validate_positive_finite_number(mad_threshold, "mad_threshold")
 
     if (
         isinstance(min_sample_size, bool)
@@ -171,6 +205,7 @@ def _evaluate_array_with_safeguards(
     method: str,
     iqr_multiplier: float,
     zscore_threshold: float,
+    mad_threshold: float = DEFAULT_MAD_THRESHOLD,
     min_sample_size: int,
     enforce_min_sample_size: bool = True,
 ) -> tuple[np.ndarray, float | None, float | None, int, str | None]:
@@ -213,6 +248,17 @@ def _evaluate_array_with_safeguards(
                 valid_count,
                 "zero_iqr",
             )
+    elif method == "mad":
+        median = float(np.median(finite_values))
+        mad = float(np.median(np.abs(finite_values - median)))
+        if mad == 0.0:
+            return (
+                np.zeros(arr.shape, dtype=bool),
+                median,
+                median,
+                valid_count,
+                "zero_mad",
+            )
     else:
         mean = float(np.mean(finite_values))
         std = float(np.std(finite_values))
@@ -230,6 +276,7 @@ def _evaluate_array_with_safeguards(
         method=method,
         iqr_multiplier=iqr_multiplier,
         zscore_threshold=zscore_threshold,
+        mad_threshold=mad_threshold,
     )
     return mask, lower, upper, valid_count, None
 
@@ -243,6 +290,7 @@ def _detect_column_outliers_with_bounds(
     method: str = DEFAULT_OUTLIER_METHOD,
     iqr_multiplier: float = DEFAULT_IQR_MULTIPLIER,
     zscore_threshold: float = DEFAULT_ZSCORE_THRESHOLD,
+    mad_threshold: float = DEFAULT_MAD_THRESHOLD,
     min_sample_size: int = DEFAULT_OUTLIER_MIN_SAMPLE_SIZE,
 ) -> tuple[np.ndarray, dict, np.ndarray, np.ndarray]:
     """
@@ -263,6 +311,7 @@ def _detect_column_outliers_with_bounds(
         group_by=group_by,
         iqr_multiplier=iqr_multiplier,
         zscore_threshold=zscore_threshold,
+        mad_threshold=mad_threshold,
         min_sample_size=min_sample_size,
         columns=df.columns,
     )
@@ -302,6 +351,7 @@ def _detect_column_outliers_with_bounds(
                 method=method,
                 iqr_multiplier=iqr_multiplier,
                 zscore_threshold=zscore_threshold,
+                mad_threshold=mad_threshold,
                 min_sample_size=min_sample_size,
                 enforce_min_sample_size=False,
             )
@@ -331,7 +381,11 @@ def _detect_column_outliers_with_bounds(
         return combined_mask, report, lower_bounds, upper_bounds
 
     # Grouped mode: analyze each distinct non-missing group independently.
-    assert group_by is not None
+    if group_by is None:
+        raise ValueError(
+            "outlier_group_by must be a non-empty column name when "
+            "outlier_mode is 'grouped'."
+        )
     group_series = _replace_blank_strings_with_nan(df[group_by])
     missing_group_mask = group_series.isna().to_numpy(dtype=bool)
     missing_group_rows = int(missing_group_mask.sum())
@@ -360,6 +414,7 @@ def _detect_column_outliers_with_bounds(
                 method=method,
                 iqr_multiplier=iqr_multiplier,
                 zscore_threshold=zscore_threshold,
+                mad_threshold=mad_threshold,
                 min_sample_size=min_sample_size,
             )
         )
@@ -422,6 +477,7 @@ def detect_column_outliers(
     method: str = DEFAULT_OUTLIER_METHOD,
     iqr_multiplier: float = DEFAULT_IQR_MULTIPLIER,
     zscore_threshold: float = DEFAULT_ZSCORE_THRESHOLD,
+    mad_threshold: float = DEFAULT_MAD_THRESHOLD,
     min_sample_size: int = DEFAULT_OUTLIER_MIN_SAMPLE_SIZE,
 ) -> tuple[np.ndarray, dict]:
     """
@@ -432,10 +488,11 @@ def detect_column_outliers(
         column: Name of the numeric column to analyze.
         mode: "global" (entire column) or "grouped" (per group_by value).
         group_by: Column name used to group rows when mode == "grouped".
-        method: Outlier detection method ("iqr" or "zscore").
+        method: Outlier detection method ("iqr", "zscore", or "mad").
         iqr_multiplier: Multiplier for IQR bounds.
         zscore_threshold: Absolute Z-Score threshold.
-        min_sample_size: Minimum valid finite observations required.
+        mad_threshold: Absolute Modified Z-Score threshold (MAD method).
+        min_sample_size: Minimum valid finite observations required (grouped mode).
 
     Returns:
         A tuple of (boolean_outlier_mask, column_outlier_report).
@@ -448,9 +505,71 @@ def detect_column_outliers(
         method=method,
         iqr_multiplier=iqr_multiplier,
         zscore_threshold=zscore_threshold,
+        mad_threshold=mad_threshold,
         min_sample_size=min_sample_size,
     )
     return mask, report
+
+
+def _impute_unit_price_per_product(
+    working_df: pd.DataFrame,
+    *,
+    strategy: str,
+    imputation_warnings: list[str],
+) -> tuple[np.ndarray, int]:
+    """
+    Impute missing unit_price within each product group first, falling back to
+    global median/mean with a recorded warning when per-product stats are absent.
+    """
+    arr = working_df["unit_price"].to_numpy(dtype=np.float64, copy=True)
+    nan_mask = np.isnan(arr)
+    if not nan_mask.any():
+        return arr, 0
+
+    valid_global = arr[~nan_mask]
+    if valid_global.size == 0:
+        return arr, 0
+
+    agg_fn = np.nanmedian if strategy == "median" else np.nanmean
+    global_fill = float(agg_fn(valid_global))
+    imputed_count = 0
+    global_fallback_count = 0
+
+    if "product" in working_df.columns:
+        products = working_df["product"]
+        group_stats: dict = {}
+        for prod_val, pos_idx in products.groupby(
+            products, sort=False, dropna=True
+        ).indices.items():
+            prod_vals = arr[pos_idx]
+            prod_valid = prod_vals[~np.isnan(prod_vals)]
+            if prod_valid.size > 0:
+                group_stats[prod_val] = float(agg_fn(prod_valid))
+
+        prod_array = products.to_numpy()
+        for pos in np.flatnonzero(nan_mask):
+            prod_val = prod_array[pos]
+            if not pd.isna(prod_val) and prod_val in group_stats:
+                arr[pos] = group_stats[prod_val]
+            else:
+                arr[pos] = global_fill
+                global_fallback_count += 1
+            imputed_count += 1
+    else:
+        arr[nan_mask] = global_fill
+        imputed_count = int(nan_mask.sum())
+        global_fallback_count = imputed_count
+
+    if global_fallback_count > 0:
+        warning_msg = (
+            f"Imputed {global_fallback_count} missing 'unit_price' value(s) "
+            f"using global {strategy} fallback because per-product prices "
+            "were unavailable."
+        )
+        imputation_warnings.append(warning_msg)
+        logger.warning(warning_msg)
+
+    return arr, imputed_count
 
 
 def clean_data(
@@ -464,16 +583,19 @@ def clean_data(
     outlier_min_sample_size: int = DEFAULT_OUTLIER_MIN_SAMPLE_SIZE,
     iqr_multiplier: float = DEFAULT_IQR_MULTIPLIER,
     zscore_threshold: float = DEFAULT_ZSCORE_THRESHOLD,
+    mad_threshold: float = DEFAULT_MAD_THRESHOLD,
     outlier_columns: tuple[str, ...] | list[str] = DEFAULT_OUTLIER_COLUMNS,
     drop_duplicates: bool = DEFAULT_DROP_DUPLICATES,
+    decimal_separator: str = DEFAULT_DECIMAL_SEPARATOR,
+    dayfirst: bool = DEFAULT_DAYFIRST,
     save_path: str | Path | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """
     Clean raw business sales data without modifying the original DataFrame.
 
-    Handles blank strings, missing values (NaN), invalid numeric/date entries,
-    optional duplicate removal, and global or grouped IQR/Z-Score outlier
-    detection with statistical safety safeguards.
+    Handles blank strings, strict currency/thousands normalization, missing
+    values (NaN), negative-quantity quarantine (potential returns), optional
+    duplicate removal, and global or grouped IQR/Z-Score/MAD outlier detection.
 
     Returns:
         A tuple of (cleaned_df, cleaning_report).
@@ -501,12 +623,19 @@ def clean_data(
             f"Choose from {sorted(SUPPORTED_OUTLIER_ACTIONS)}."
         )
 
+    if decimal_separator not in SUPPORTED_DECIMAL_SEPARATORS:
+        raise ValueError(
+            f"Unsupported decimal_separator: {decimal_separator}. "
+            f"Choose from {sorted(SUPPORTED_DECIMAL_SEPARATORS)}."
+        )
+
     _validate_outlier_parameters(
         method=outlier_method,
         mode=outlier_mode,
         group_by=outlier_group_by,
         iqr_multiplier=iqr_multiplier,
         zscore_threshold=zscore_threshold,
+        mad_threshold=mad_threshold,
         min_sample_size=outlier_min_sample_size,
         columns=df.columns,
     )
@@ -516,6 +645,7 @@ def clean_data(
 
     invalid_values_handled: dict[str, int] = {}
     imputed_values: dict[str, int] = {}
+    imputation_warnings: list[str] = []
     missing_cost_values: dict[str, int] = {}
     valid_zero_cost_values: dict[str, int] = {}
     duplicates_removed = 0
@@ -526,9 +656,9 @@ def clean_data(
             working_df[column]
         )
 
-    # 2. Coerce numeric columns and mark invalid values as NaN.
-    # Separate required sales columns from optional cost columns so missing
-    # or invalid costs never delete valid sales records and are never imputed.
+    # 2. Coerce numeric columns with strict currency/thousands normalization.
+    # Negative finite quantities are quarantined as potential returns rather
+    # than discarded as corrupt errors or mixed into sales revenue/profit.
     numeric_rules = [
         (column, True) for column in POSITIVE_NUMERIC_COLUMNS
     ] + [
@@ -539,6 +669,7 @@ def clean_data(
     present_cost_cols: list[str] = []
     invalid_cost_masks: dict[str, np.ndarray] = {}
     row_positions = np.arange(initial_rows, dtype=np.intp)
+    negative_qty_mask = np.zeros(initial_rows, dtype=bool)
 
     for column, strictly_positive in numeric_rules:
         if column not in working_df.columns:
@@ -550,16 +681,23 @@ def clean_data(
             present_cost_cols.append(column)
 
         original_missing = working_df[column].isna().to_numpy(dtype=bool)
-        numeric_series = pd.to_numeric(
+        numeric_series = normalize_numeric_series(
             working_df[column],
-            errors="coerce",
-        ).astype("float64")
+            decimal_separator=decimal_separator,
+        )
         values = numeric_series.to_numpy(copy=True)
 
-        bad_numeric = ~np.isfinite(values) | (
-            (values <= 0.0) if strictly_positive else (values < 0.0)
-        )
-        invalid_non_missing = ~original_missing & bad_numeric
+        if column == "quantity":
+            negative_qty_mask = (
+                ~original_missing & np.isfinite(values) & (values < 0.0)
+            )
+            bad_numeric = ~np.isfinite(values) | (values == 0.0)
+            invalid_non_missing = ~original_missing & bad_numeric
+        else:
+            bad_numeric = ~np.isfinite(values) | (
+                (values <= 0.0) if strictly_positive else (values < 0.0)
+            )
+            invalid_non_missing = ~original_missing & bad_numeric
 
         invalid_count = int(invalid_non_missing.sum())
         if invalid_count > 0:
@@ -585,6 +723,7 @@ def clean_data(
         parsed_dates = pd.to_datetime(
             working_df["order_date"],
             errors="coerce",
+            dayfirst=dayfirst,
         )
         invalid_date_count = int(
             (~original_missing_dates & parsed_dates.isna()).sum()
@@ -592,6 +731,25 @@ def clean_data(
         if invalid_date_count > 0:
             invalid_values_handled["order_date"] = invalid_date_count
         working_df["order_date"] = parsed_dates
+
+    # Quarantine negative-quantity rows (potential returns) before sales cleaning.
+    potential_returns_count = int(negative_qty_mask.sum())
+    if potential_returns_count > 0:
+        potential_returns_df = (
+            df.iloc[negative_qty_mask].copy().reset_index(drop=True)
+        )
+        keep_non_returns = ~negative_qty_mask
+        working_df = working_df.iloc[keep_non_returns]
+        row_positions = row_positions[keep_non_returns]
+        potential_returns_warning: str | None = (
+            f"WARNING: Quarantined {potential_returns_count} record(s) with "
+            "negative quantity as potential returns; excluded from sales "
+            "revenue and profit calculations."
+        )
+        logger.warning(potential_returns_warning)
+    else:
+        potential_returns_df = df.iloc[0:0].copy().reset_index(drop=True)
+        potential_returns_warning = None
 
     # 4. Handle missing/invalid values in required sales columns only.
     # Optional cost columns (unit_cost, cost) are preserved as NaN and are
@@ -601,12 +759,16 @@ def clean_data(
     if missing_strategy == "drop":
         drop_subset = id_columns + present_required_numeric_cols
         if drop_subset:
-            keep_mask = working_df[drop_subset].notna().all(axis=1).to_numpy(dtype=bool)
+            keep_mask = (
+                working_df[drop_subset].notna().all(axis=1).to_numpy(dtype=bool)
+            )
             working_df = working_df.iloc[keep_mask]
             row_positions = row_positions[keep_mask]
     else:
         if id_columns:
-            keep_mask = working_df[id_columns].notna().all(axis=1).to_numpy(dtype=bool)
+            keep_mask = (
+                working_df[id_columns].notna().all(axis=1).to_numpy(dtype=bool)
+            )
             working_df = working_df.iloc[keep_mask]
             row_positions = row_positions[keep_mask]
 
@@ -623,14 +785,23 @@ def clean_data(
                 row_positions = row_positions[keep_mask]
                 continue
 
-            fill_value = (
-                float(np.nanmedian(valid_values))
-                if missing_strategy == "median"
-                else float(np.nanmean(valid_values))
-            )
-            arr[nan_mask] = fill_value
-            working_df[column] = arr
-            imputed_values[column] = int(nan_mask.sum())
+            if column == "unit_price":
+                filled_arr, imputed_cnt = _impute_unit_price_per_product(
+                    working_df,
+                    strategy=missing_strategy,
+                    imputation_warnings=imputation_warnings,
+                )
+                working_df[column] = filled_arr
+                imputed_values[column] = imputed_cnt
+            else:
+                fill_value = (
+                    float(np.nanmedian(valid_values))
+                    if missing_strategy == "median"
+                    else float(np.nanmean(valid_values))
+                )
+                arr[nan_mask] = fill_value
+                working_df[column] = arr
+                imputed_values[column] = int(nan_mask.sum())
 
     # 5. Optionally remove exact duplicate rows.
     if drop_duplicates:
@@ -664,6 +835,7 @@ def clean_data(
                 method=outlier_method,
                 iqr_multiplier=iqr_multiplier,
                 zscore_threshold=zscore_threshold,
+                mad_threshold=mad_threshold,
                 min_sample_size=outlier_min_sample_size,
             )
         )
@@ -724,7 +896,11 @@ def clean_data(
         "rows_removed": initial_rows - final_rows,
         "missing_strategy": missing_strategy,
         "imputed_values": imputed_values,
+        "imputation_warnings": imputation_warnings,
         "invalid_values_handled": invalid_values_handled,
+        "potential_returns_count": potential_returns_count,
+        "potential_returns_df": potential_returns_df,
+        "potential_returns_warning": potential_returns_warning,
         "missing_cost_values": missing_cost_values,
         "valid_zero_cost_values": valid_zero_cost_values,
         "duplicates_removed": duplicates_removed,

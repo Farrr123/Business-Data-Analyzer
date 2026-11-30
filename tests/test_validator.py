@@ -125,7 +125,10 @@ def test_detect_invalid_quantity_and_unit_price():
 
     report = validate_data(df)
 
-    assert report["critical_issues"]["invalid_quantity"] == 2
+    # 0 is corrupt quantity; -2 is separated as a potential return.
+    assert report["critical_issues"]["invalid_quantity"] == 1
+    assert report["potential_returns"] == 1
+    assert report["warnings"]["potential_returns"] == 1
     assert report["critical_issues"]["invalid_unit_price"] == 2
     
 def test_detect_warnings():
@@ -227,3 +230,50 @@ def test_detect_missing_and_invalid_cost_as_non_blocking_warnings():
     assert report["warnings"]["missing_unit_cost"] == 2
     assert report["warnings"]["invalid_unit_cost"] == 2
     assert not any(report["critical_issues"].values())
+
+
+def test_validate_distinguishes_exact_duplicates_and_multi_line_orders():
+    df = pd.DataFrame({
+        "order_id": [101, 101, 102, 102, 103],
+        "product": ["Laptop", "Mouse", "Keyboard", "Keyboard", "Monitor"],
+        "quantity": [1, 2, 1, 1, 1],
+        "unit_price": [25000, 350, 750, 750, 6500],
+    })
+
+    report = validate_data(df)
+
+    # Order 102 has 1 exact duplicate row; order 101 is a valid multi-line order.
+    assert report["exact_duplicate_rows"] == 1
+    assert report["multi_line_order_ids"] == 1
+
+
+def test_validate_strict_currency_normalization_and_ambiguous_commas():
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "quantity": ["2", "3", "1", "1"],
+        "unit_price": ["1,250.50 EGP", "$500", "1250,50", "1,25"],
+    })
+
+    report_us = validate_data(df, decimal_separator=".")
+    # "1,250.50 EGP" and "$500" are valid; "1250,50" and "1,25" are rejected.
+    assert report_us["invalid_unit_price"] == 2
+
+    df_eu = pd.DataFrame({
+        "order_id": [1, 2],
+        "quantity": ["2", "1"],
+        "unit_price": ["1250,50", "1.250,50 EGP"],
+    })
+    report_eu = validate_data(df_eu, decimal_separator=",")
+    assert report_eu["invalid_unit_price"] == 0
+
+
+def test_validate_dayfirst_date_parsing():
+    df = pd.DataFrame({
+        "order_id": [1],
+        "quantity": [1],
+        "unit_price": [100],
+        "order_date": ["25/01/2026"],
+    })
+
+    report = validate_data(df, dayfirst=True)
+    assert report["invalid_dates"] == 0

@@ -188,3 +188,43 @@ def test_all_missing_costs_analysis_continues_with_na():
     assert results["cost_warning"] is not None
     assert pd.isna(results["by_product"].loc["Laptop", "known_profit"])
     assert pd.isna(results["by_product"].loc["Laptop", "known_profit_margin_pct"])
+
+
+def test_analyze_sales_rejects_negative_zero_non_finite_and_ambiguous_cost():
+    with pytest.raises(ValueError, match="quantity"):
+        analyze_sales(pd.DataFrame({"quantity": [-2], "unit_price": [100]}))
+
+    with pytest.raises(ValueError, match="unit_price"):
+        analyze_sales(pd.DataFrame({"quantity": [2], "unit_price": [float("inf")]}))
+
+    with pytest.raises(ValueError, match="Ambiguous cost columns"):
+        analyze_sales(
+            pd.DataFrame({
+                "quantity": [2],
+                "unit_price": [100],
+                "unit_cost": [50],
+                "cost": [100],
+            })
+        )
+
+
+def test_analyze_sales_multi_line_orders_and_nan_order_id_aov():
+    # Multi-line order 101 (2 items -> total 1200) + single-line order 102 (800)
+    # + row with missing order_id (revenue 5000).
+    # Total revenue = 7000, unique valid orders = 2,
+    # AOV must be (1200 + 800) / 2 = 1000.0 (NOT inflated by the NaN order_id row!).
+    df = pd.DataFrame({
+        "order_id": [101, 101, 102, None],
+        "product": ["Laptop", "Mouse", "Monitor", "Keyboard"],
+        "quantity": [1, 2, 1, 5],
+        "unit_price": [1000, 100, 800, 1000],
+    })
+
+    results = analyze_sales(df)
+
+    assert results["total_revenue"] == pytest.approx(7000.0)
+    assert results["total_orders"] == 2
+    assert results["missing_order_id_records"] == 1
+    assert results["unlinked_revenue"] == pytest.approx(5000.0)
+    assert results["financial_kpis"]["unlinked_revenue"] == pytest.approx(5000.0)
+    assert results["average_order_value"] == pytest.approx(1000.0)

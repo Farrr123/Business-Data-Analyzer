@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from analyzer.config import DEFAULT_GROWTH_FREQ
+from analyzer.config import DEFAULT_FILL_MISSING_PERIODS, DEFAULT_GROWTH_FREQ
 from analyzer.metrics import (
     classify_cost_values,
     compute_descriptive_stats,
@@ -26,18 +26,30 @@ def _extract_numeric_array(
     return numeric_series.to_numpy(dtype=np.float64)
 
 
+def _validate_positive_finite_column(arr: np.ndarray, column: str) -> None:
+    """Reject NaN, infinite, zero, or negative values in required sales columns."""
+    if arr.size == 0:
+        return
+    if not np.isfinite(arr).all() or (arr <= 0.0).any():
+        raise ValueError(
+            f"Column '{column}' must contain only finite positive values."
+        )
+
+
 def analyze_sales(
     df: pd.DataFrame,
     *,
     growth_freq: str = DEFAULT_GROWTH_FREQ,
+    fill_missing_periods: bool = DEFAULT_FILL_MISSING_PERIODS,
 ) -> dict:
     """
     Analyze business sales data and return financial KPIs, growth rates,
     statistical summaries, and grouped breakdowns.
 
-    Supports optional ``unit_cost`` or ``cost`` columns. Missing or invalid
-    cost values are never treated as zero and never block sales analysis;
-    profit and margin are computed strictly on records with valid known costs.
+    Supports optional ``unit_cost`` or ``cost`` columns (mutually exclusive).
+    Missing or invalid cost values are never treated as zero and never block
+    sales analysis; profit and margin are computed strictly on records with
+    valid known costs.
     """
     if not isinstance(df, pd.DataFrame):
         raise TypeError("Input must be a pandas DataFrame.")
@@ -58,12 +70,21 @@ def analyze_sales(
     except ValueError as error:
         raise ValueError("Quantity and unit_price must be numeric.") from error
 
+    _validate_positive_finite_column(quantity_arr, "quantity")
+    _validate_positive_finite_column(unit_price_arr, "unit_price")
+
+    if "unit_cost" in working_df.columns and "cost" in working_df.columns:
+        raise ValueError(
+            "Ambiguous cost columns: DataFrame contains both 'unit_cost' and "
+            "'cost'. Provide only one cost column."
+        )
+
     revenue_arr = compute_revenue_array(quantity_arr, unit_price_arr)
     valid_rev_mask = np.isfinite(revenue_arr)
 
     cost_col_name: str | None = None
-    unit_cost_raw = None
-    total_cost_raw = None
+    unit_cost_raw: pd.Series | None = None
+    total_cost_raw: pd.Series | None = None
     if "unit_cost" in working_df.columns:
         cost_col_name = "unit_cost"
         unit_cost_raw = working_df["unit_cost"]
@@ -73,7 +94,7 @@ def analyze_sales(
 
     has_cost_column = cost_col_name is not None
     invalid_cost_override = None
-    if has_cost_column:
+    if cost_col_name is not None:
         stored_masks = df.attrs.get("invalid_cost_masks", {})
         if cost_col_name in stored_masks:
             invalid_cost_override = stored_masks[cost_col_name]
@@ -82,13 +103,19 @@ def analyze_sales(
     working_df["unit_price"] = unit_price_arr
     working_df["total_sales"] = revenue_arr
 
-    cost_arr = None
+    cost_arr: np.ndarray | None = None
     known_mask = np.zeros(len(working_df), dtype=bool)
     missing_cost_mask = np.zeros(len(working_df), dtype=bool)
     invalid_cost_mask = np.zeros(len(working_df), dtype=bool)
 
     if has_cost_column:
-        raw_series = unit_cost_raw if unit_cost_raw is not None else total_cost_raw
+        raw_series = (
+            unit_cost_raw if unit_cost_raw is not None else total_cost_raw
+        )
+        if raw_series is None:
+            raise RuntimeError(
+                "Expected 'unit_cost' or 'cost' column to be present."
+            )
         (
             cleaned_raw_cost,
             missing_cost_mask,
@@ -127,11 +154,28 @@ def analyze_sales(
         working_df["_known_revenue"] = np.where(known_mask, revenue_arr, 0.0)
         working_df["_known_cost"] = np.where(known_mask, cost_arr, 0.0)
 
-    total_orders = (
-        int(working_df["order_id"].nunique())
-        if "order_id" in working_df.columns
-        else len(working_df)
-    )
+    # Count unique valid order IDs and compute order-linked revenue so rows
+    # with missing order_id never inflate Average Order Value (AOV).
+    missing_order_id_records = 0
+    order_linked_revenue: float | None = None
+    if "order_id" in working_df.columns:
+        blank_order_id = working_df["order_id"].map(
+            lambda value: isinstance(value, str) and not value.strip()
+        )
+        valid_order_mask = (
+            ~(working_df["order_id"].isna() | blank_order_id)
+        ).to_numpy(dtype=bool)
+        missing_order_id_records = int((~valid_order_mask).sum())
+        total_orders = int(
+            working_df.loc[valid_order_mask, "order_id"].nunique()
+        )
+        order_linked_revenue = (
+            float(np.sum(revenue_arr[valid_order_mask & valid_rev_mask]))
+            if valid_order_mask.any()
+            else 0.0
+        )
+    else:
+        total_orders = len(working_df)
 
     financial_kpis = compute_financial_kpis(
         quantity_arr,
@@ -139,6 +183,7 @@ def analyze_sales(
         unit_cost=unit_cost_raw,
         total_cost=total_cost_raw,
         order_count=total_orders,
+        order_linked_revenue=order_linked_revenue,
         invalid_cost_mask=invalid_cost_override,
     )
 
@@ -148,8 +193,9 @@ def analyze_sales(
         working_df,
         date_col="order_date",
         revenue_col="total_sales",
-        cost_col="total_cost" if has_cost_data else None,
+        cost_col="total_cost" if has_cost_column else None,
         freq=growth_freq,
+        fill_missing_periods=fill_missing_periods,
     )
 
     statistics = {
@@ -168,6 +214,8 @@ def analyze_sales(
         "known_revenue": financial_kpis["known_revenue"],
         "total_quantity_sold": financial_kpis["total_quantity_sold"],
         "total_orders": financial_kpis["total_orders"],
+        "missing_order_id_records": missing_order_id_records,
+        "unlinked_revenue": financial_kpis["unlinked_revenue"],
         "total_cost": financial_kpis["total_cost"],
         "known_cost": financial_kpis["known_cost"],
         "net_profit": financial_kpis["net_profit"],
@@ -197,26 +245,46 @@ def analyze_sales(
 
     for result_name, column in group_columns.items():
         if column in working_df.columns:
-            agg_dict = {
-                "total_quantity_sold": ("quantity", "sum"),
-                "total_revenue": ("total_sales", "sum"),
+            agg_dict: dict[str, pd.NamedAgg] = {
+                "total_quantity_sold": pd.NamedAgg(
+                    column="quantity", aggfunc="sum"
+                ),
+                "total_revenue": pd.NamedAgg(
+                    column="total_sales", aggfunc="sum"
+                ),
             }
             if has_cost_column:
-                agg_dict["total_records"] = ("total_sales", "size")
-                agg_dict["known_cost_records"] = ("_known_cost_flag", "sum")
-                agg_dict["missing_cost_records"] = ("_missing_cost_flag", "sum")
-                agg_dict["invalid_cost_records"] = ("_invalid_cost_flag", "sum")
-                agg_dict["known_revenue"] = ("_known_revenue", "sum")
-                agg_dict["_known_cost_sum"] = ("_known_cost", "sum")
+                agg_dict["total_records"] = pd.NamedAgg(
+                    column="total_sales", aggfunc="size"
+                )
+                agg_dict["known_cost_records"] = pd.NamedAgg(
+                    column="_known_cost_flag", aggfunc="sum"
+                )
+                agg_dict["missing_cost_records"] = pd.NamedAgg(
+                    column="_missing_cost_flag", aggfunc="sum"
+                )
+                agg_dict["invalid_cost_records"] = pd.NamedAgg(
+                    column="_invalid_cost_flag", aggfunc="sum"
+                )
+                agg_dict["known_revenue"] = pd.NamedAgg(
+                    column="_known_revenue", aggfunc="sum"
+                )
+                agg_dict["_known_cost_sum"] = pd.NamedAgg(
+                    column="_known_cost", aggfunc="sum"
+                )
 
             grouped = working_df.groupby(column).agg(**agg_dict)
 
             if has_cost_column:
-                known_recs = grouped["known_cost_records"].to_numpy(dtype=np.int64)
+                known_recs = grouped["known_cost_records"].to_numpy(
+                    dtype=np.int64
+                )
                 total_recs = grouped["total_records"].to_numpy(dtype=np.int64)
                 tot_rev = grouped["total_revenue"].to_numpy(dtype=np.float64)
                 kn_rev = grouped["known_revenue"].to_numpy(dtype=np.float64)
-                kn_cost_sum = grouped["_known_cost_sum"].to_numpy(dtype=np.float64)
+                kn_cost_sum = grouped["_known_cost_sum"].to_numpy(
+                    dtype=np.float64
+                )
 
                 has_known = known_recs > 0
                 kn_cost = np.where(has_known, kn_cost_sum, np.nan)

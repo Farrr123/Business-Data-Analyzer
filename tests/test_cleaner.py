@@ -66,7 +66,10 @@ def test_clean_data_drop_strategy_handles_nan_and_invalids(dirty_sales_df):
     assert report["final_rows"] == 1
     assert report["rows_removed"] == 6
     assert report["duplicates_removed"] == 1
-    assert report["invalid_values_handled"]["quantity"] == 3  # -3, inf, "bad"
+    assert report["invalid_values_handled"]["quantity"] == 2  # inf, "bad"
+    assert report["potential_returns_count"] == 1  # -3 quarantined
+    assert list(report["potential_returns_df"]["order_id"]) == [3]
+    assert report["potential_returns_warning"] is not None
     assert report["invalid_values_handled"]["unit_price"] == 1  # 0
     assert report["invalid_values_handled"]["unit_cost"] == 1  # -10
     assert report["invalid_values_handled"]["order_date"] == 1  # "not-a-date"
@@ -620,3 +623,120 @@ def test_duplicate_dataframe_index_with_drop_duplicates_true():
     masks = cleaned.attrs["invalid_cost_masks"]["unit_cost"]
     assert len(masks) == len(cleaned)
     assert masks == [True, False, False, True]
+
+
+def test_clean_data_quarantines_negative_quantities_without_altering_sales():
+    from analyzer.sales_analysis import analyze_sales
+
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3],
+        "product": ["Laptop", "Laptop", "Mouse"],
+        "quantity": [2, -1, 5],
+        "unit_price": [1000, 1000, 100],
+        "unit_cost": [700, 700, 60],
+    })
+
+    cleaned, report = clean_data(df, missing_strategy="drop")
+
+    assert len(cleaned) == 2
+    assert cleaned["order_id"].tolist() == [1, 3]
+    assert report["potential_returns_count"] == 1
+    assert len(report["potential_returns_df"]) == 1
+    assert report["potential_returns_df"].loc[0, "order_id"] == 2
+    assert report["potential_returns_df"].loc[0, "quantity"] == -1
+    assert report["potential_returns_warning"] is not None
+    assert "quantity" not in report["invalid_values_handled"]
+
+    # Sales analysis excludes quarantined returns from revenue and profit.
+    results = analyze_sales(cleaned)
+    assert results["total_revenue"] == pytest.approx(2500.0)
+    assert results["known_cost"] == pytest.approx(1700.0)
+    assert results["known_profit"] == pytest.approx(800.0)
+
+
+def test_clean_data_strict_currency_and_european_decimal_handling():
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4],
+        "order_date": ["25/01/2026", "26/01/2026", "27/01/2026", "28/01/2026"],
+        "quantity": ["2", "1", "1", "1"],
+        "unit_price": ["1,250.50 EGP", "$500", "500 SAR", "1250,50"],
+        "unit_cost": ["USD 800", "300 EGP", "200", "1250,50"],
+    })
+
+    cleaned_us, report_us = clean_data(
+        df,
+        missing_strategy="drop",
+        decimal_separator=".",
+        dayfirst=True,
+    )
+    # Row 4 ("1250,50" unit_price) is ambiguous under "." and dropped.
+    assert len(cleaned_us) == 3
+    assert cleaned_us["unit_price"].tolist() == pytest.approx([1250.5, 500.0, 500.0])
+    assert cleaned_us["unit_cost"].tolist() == pytest.approx([800.0, 300.0, 200.0])
+    assert report_us["invalid_values_handled"]["unit_price"] == 1
+    assert cleaned_us["order_date"].dt.month.tolist() == [1, 1, 1]
+    assert cleaned_us["order_date"].dt.day.tolist() == [25, 26, 27]
+
+    df_eu = pd.DataFrame({
+        "order_id": [1, 2],
+        "quantity": ["1", "2"],
+        "unit_price": ["1250,50", "1.250,50 EGP"],
+    })
+    cleaned_eu, _ = clean_data(df_eu, decimal_separator=",")
+    assert len(cleaned_eu) == 2
+    assert cleaned_eu["unit_price"].tolist() == pytest.approx([1250.5, 1250.5])
+
+
+def test_clean_data_per_product_imputation_and_global_fallback_warning():
+    df = pd.DataFrame({
+        "order_id": [1, 2, 3, 4, 5],
+        "product": ["Laptop", "Laptop", "Mouse", "Mouse", "NewSKU"],
+        "quantity": [1, 1, 2, 2, 1],
+        "unit_price": [25000.0, np.nan, 350.0, np.nan, np.nan],
+    })
+
+    cleaned, report = clean_data(df, missing_strategy="median")
+
+    # Laptop gets 25000, Mouse gets 350, NewSKU falls back to global median (25000+350)/2=12675.
+    assert cleaned.loc[1, "unit_price"] == pytest.approx(25000.0)
+    assert cleaned.loc[3, "unit_price"] == pytest.approx(350.0)
+    assert cleaned.loc[4, "unit_price"] == pytest.approx(12675.0)
+    assert len(report["imputation_warnings"]) == 1
+    assert "global median fallback" in report["imputation_warnings"][0]
+
+
+def test_outlier_mad_detection_and_zero_mad_safeguard():
+    # Group "Variable": MAD > 0 with extreme outlier at 500
+    # Group "Flat": >50% identical values -> MAD == 0 -> skipped with zero_mad
+    rows = []
+    oid = 1
+    for price in [100, 102, 98, 101, 99, 103, 97, 100, 500]:
+        rows.append({"order_id": oid, "grp": "Variable", "quantity": 1, "unit_price": float(price)})
+        oid += 1
+    for price in [50, 50, 50, 50, 50, 50, 50, 51, 999]:
+        rows.append({"order_id": oid, "grp": "Flat", "quantity": 1, "unit_price": float(price)})
+        oid += 1
+
+    df = pd.DataFrame(rows)
+    cleaned, report = clean_data(
+        df,
+        outlier_mode="grouped",
+        outlier_group_by="grp",
+        outlier_method="mad",
+        outlier_action="flag",
+        outlier_columns=("unit_price",),
+        outlier_min_sample_size=8,
+    )
+
+    col_rep = report["outliers_detected"]["unit_price"]
+    assert col_rep["groups"]["Variable"]["skipped"] is False
+    assert col_rep["groups"]["Variable"]["count"] == 1
+    assert col_rep["groups"]["Variable"]["outlier_indices"] == [8]
+    assert col_rep["groups"]["Flat"]["skipped"] is True
+    assert col_rep["groups"]["Flat"]["skip_reason"] == "zero_mad"
+    assert col_rep["skip_reasons"] == {"zero_mad": 1}
+    assert bool(cleaned.loc[8, "is_outlier"]) is True
+    assert int(cleaned["is_outlier"].sum()) == 1
+
+    with pytest.raises(ValueError, match="mad_threshold"):
+        detect_outliers_mask([1, 2, 3, 4], method="mad", mad_threshold=float("nan"))

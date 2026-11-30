@@ -3,7 +3,10 @@
 import numpy as np
 import pandas as pd
 
-from analyzer.config import DEFAULT_GROWTH_FREQ
+from analyzer.config import (
+    DEFAULT_FILL_MISSING_PERIODS,
+    DEFAULT_GROWTH_FREQ,
+)
 
 _FREQ_ALIASES = {
     "D": "D",
@@ -167,6 +170,7 @@ def compute_financial_kpis(
     unit_cost: np.ndarray | pd.Series | list | None = None,
     total_cost: np.ndarray | pd.Series | list | None = None,
     order_count: int | None = None,
+    order_linked_revenue: float | None = None,
     invalid_cost_mask: np.ndarray | list[bool] | None = None,
 ) -> dict:
     """
@@ -191,9 +195,22 @@ def compute_financial_kpis(
     total_orders = (
         int(order_count) if order_count is not None else total_records
     )
-    average_order_value = (
-        float(total_revenue / total_orders) if total_orders > 0 else 0.0
+    aov_numerator = (
+        float(order_linked_revenue)
+        if order_linked_revenue is not None
+        else total_revenue
     )
+    unlinked_revenue = (
+        float(total_revenue - aov_numerator)
+        if order_linked_revenue is not None
+        else 0.0
+    )
+    if total_orders > 0:
+        average_order_value: float | None = float(aov_numerator / total_orders)
+    elif total_records == 0:
+        average_order_value = 0.0
+    else:
+        average_order_value = None
 
     has_cost_column = unit_cost is not None or total_cost is not None
 
@@ -201,6 +218,7 @@ def compute_financial_kpis(
         return {
             "total_revenue": total_revenue,
             "known_revenue": 0.0,
+            "unlinked_revenue": unlinked_revenue,
             "total_quantity_sold": total_quantity_sold,
             "total_orders": total_orders,
             "total_records": total_records,
@@ -310,6 +328,7 @@ def compute_financial_kpis(
     return {
         "total_revenue": total_revenue,
         "known_revenue": known_revenue,
+        "unlinked_revenue": unlinked_revenue,
         "total_quantity_sold": total_quantity_sold,
         "total_orders": total_orders,
         "total_records": total_records,
@@ -354,6 +373,55 @@ def _safe_nanmean(values: np.ndarray) -> float | None:
     return float(np.mean(finite))
 
 
+def _safe_geometric_mean_period_growth(series_values: np.ndarray) -> float | None:
+    """
+    Compute geometric mean per-period compound growth rate (%) across periods.
+
+    Defined only when periods_count >= 2, first > 0, and last > 0.
+    """
+    if series_values.size < 2:
+        return None
+
+    first = float(series_values[0])
+    last = float(series_values[-1])
+    if (
+        first <= 0.0
+        or last <= 0.0
+        or not (np.isfinite(first) and np.isfinite(last))
+    ):
+        return None
+
+    intervals = series_values.size - 1
+    return float((((last / first) ** (1.0 / intervals)) - 1.0) * 100.0)
+
+
+def _resolve_period_code(
+    freq: str,
+    dates: pd.Series | None = None,
+) -> str:
+    """Resolve explicit frequency or 'auto' into a pandas period code."""
+    freq_upper = freq.upper()
+    if freq_upper == "AUTO":
+        if dates is None or dates.empty:
+            return "M"
+        span_days = int((dates.max() - dates.min()).days)
+        if span_days <= 14:
+            return "D"
+        if span_days <= 90:
+            return "W"
+        if span_days <= 730:
+            return "M"
+        return "Q"
+
+    period_code = _FREQ_ALIASES.get(freq_upper)
+    if period_code is None:
+        supported = sorted([*_FREQ_ALIASES.keys(), "AUTO"])
+        raise ValueError(
+            f"Unsupported growth frequency: {freq}. Supported: {supported}."
+        )
+    return period_code
+
+
 def compute_period_growth(
     df: pd.DataFrame,
     *,
@@ -361,25 +429,39 @@ def compute_period_growth(
     revenue_col: str = "total_sales",
     cost_col: str | None = "total_cost",
     freq: str = DEFAULT_GROWTH_FREQ,
+    fill_missing_periods: bool = DEFAULT_FILL_MISSING_PERIODS,
 ) -> dict:
     """
-    Aggregate revenue (and optional cost/profit) by time period and compute
-    period-over-period growth rates using NumPy.
+    Aggregate revenue (and optional known cost/profit) by time period and
+    compute period-over-period and geometric mean per-period growth rates
+    using NumPy.
+
+    Missing or invalid costs are never treated as zero during period grouping.
+    Profit growth is computed strictly between comparable consecutive periods
+    that both have complete known-cost coverage.
     """
-    period_code = _FREQ_ALIASES.get(freq.upper())
-    if period_code is None:
+    freq_upper = freq.upper()
+    if freq_upper != "AUTO" and freq_upper not in _FREQ_ALIASES:
+        supported = sorted([*_FREQ_ALIASES.keys(), "AUTO"])
         raise ValueError(
-            f"Unsupported growth frequency: {freq}. "
-            f"Supported: {sorted(_FREQ_ALIASES.keys())}."
+            f"Unsupported growth frequency: {freq}. Supported: {supported}."
         )
 
     empty_result = {
         "frequency": freq,
+        "resolved_frequency": (
+            None if freq_upper == "AUTO" else _FREQ_ALIASES[freq_upper]
+        ),
         "periods_count": 0,
         "overall_revenue_growth_pct": None,
         "average_period_revenue_growth_pct": None,
+        "geometric_mean_period_growth_pct": None,
         "overall_profit_growth_pct": None,
         "average_period_profit_growth_pct": None,
+        "has_partial_cost_periods": False,
+        "period_cost_warning": None,
+        "excluded_invalid_date_rows": 0,
+        "excluded_revenue": 0.0,
         "period_summary": pd.DataFrame(),
     }
 
@@ -388,54 +470,196 @@ def compute_period_growth(
 
     working = df.copy()
     working[date_col] = pd.to_datetime(working[date_col], errors="coerce")
+
+    invalid_date_mask = working[date_col].isna()
+    excluded_invalid_date_rows = int(invalid_date_mask.sum())
+    if excluded_invalid_date_rows > 0:
+        excluded_rev_vals = pd.to_numeric(
+            working.loc[invalid_date_mask, revenue_col],
+            errors="coerce",
+        ).to_numpy(dtype=np.float64)
+        finite_excluded = excluded_rev_vals[np.isfinite(excluded_rev_vals)]
+        excluded_revenue = (
+            float(np.sum(finite_excluded)) if finite_excluded.size else 0.0
+        )
+    else:
+        excluded_revenue = 0.0
+
     working = working.dropna(subset=[date_col])
 
     if working.empty:
-        return empty_result
+        return {
+            **empty_result,
+            "excluded_invalid_date_rows": excluded_invalid_date_rows,
+            "excluded_revenue": excluded_revenue,
+        }
 
+    period_code = _resolve_period_code(freq, working[date_col])
     working["_period"] = working[date_col].dt.to_period(period_code)
+
     has_cost = cost_col is not None and cost_col in working.columns
+    rev_values = pd.to_numeric(
+        working[revenue_col], errors="coerce"
+    ).to_numpy(dtype=np.float64)
+    working["_rev_num"] = np.where(np.isfinite(rev_values), rev_values, 0.0)
 
-    agg_spec = {"revenue": (revenue_col, "sum")}
-    if has_cost:
-        agg_spec["cost"] = (cost_col, "sum")
+    agg_spec: dict[str, pd.NamedAgg] = {
+        "revenue": pd.NamedAgg(column="_rev_num", aggfunc="sum"),
+        "total_records": pd.NamedAgg(column="_rev_num", aggfunc="size"),
+    }
 
-    grouped = (
-        working.groupby("_period", sort=True)
-        .agg(**agg_spec)
-        .reset_index()
-    )
+    if cost_col is not None and cost_col in working.columns:
+        cleaned_cost, _, _, valid_cost_mask, _ = classify_cost_values(
+            working[cost_col]
+        )
+        known_mask = np.isfinite(rev_values) & valid_cost_mask
+        working["_known_cost_flag"] = known_mask.astype(np.int64)
+        working["_known_revenue"] = np.where(known_mask, rev_values, 0.0)
+        working["_known_cost"] = np.where(known_mask, cleaned_cost, 0.0)
+
+        agg_spec["known_cost_records"] = pd.NamedAgg(
+            column="_known_cost_flag", aggfunc="sum"
+        )
+        agg_spec["known_revenue"] = pd.NamedAgg(
+            column="_known_revenue", aggfunc="sum"
+        )
+        agg_spec["_known_cost_sum"] = pd.NamedAgg(
+            column="_known_cost", aggfunc="sum"
+        )
+
+    grouped = working.groupby("_period", sort=True).agg(**agg_spec)
+
+    if fill_missing_periods and len(grouped) >= 2:
+        full_periods = pd.period_range(
+            grouped.index.min(),
+            grouped.index.max(),
+            freq=period_code,
+        )
+        grouped = grouped.reindex(full_periods)
+        grouped.index.name = "_period"
+        grouped["revenue"] = grouped["revenue"].fillna(0.0)
+        grouped["total_records"] = (
+            grouped["total_records"].fillna(0).astype(np.int64)
+        )
+        if has_cost:
+            grouped["known_cost_records"] = (
+                grouped["known_cost_records"].fillna(0).astype(np.int64)
+            )
+            grouped["known_revenue"] = grouped["known_revenue"].fillna(0.0)
+            grouped["_known_cost_sum"] = grouped["_known_cost_sum"].fillna(0.0)
+
+    grouped = grouped.reset_index()
 
     revenues = grouped["revenue"].to_numpy(dtype=np.float64)
+    total_records = grouped["total_records"].to_numpy(dtype=np.int64)
     revenue_growth = compute_growth_rates_array(revenues)
 
     summary = pd.DataFrame({
         "period": grouped["_period"].astype(str),
         "revenue": revenues,
         "revenue_growth_pct": revenue_growth,
+        "total_records": total_records,
     })
 
     overall_profit_growth: float | None = None
     avg_profit_growth: float | None = None
+    has_partial_cost_periods = False
+    period_cost_warning: str | None = None
 
     if has_cost:
-        costs = grouped["cost"].to_numpy(dtype=np.float64)
-        profits = revenues - costs
-        profit_growth = compute_growth_rates_array(profits)
+        known_cost_records = grouped["known_cost_records"].to_numpy(
+            dtype=np.int64
+        )
+        known_revenue = grouped["known_revenue"].to_numpy(dtype=np.float64)
+        known_cost_sum = grouped["_known_cost_sum"].to_numpy(dtype=np.float64)
 
-        summary["cost"] = costs
-        summary["net_profit"] = profits
-        summary["profit_growth_pct"] = profit_growth
+        has_known = known_cost_records > 0
+        known_cost = np.where(has_known, known_cost_sum, np.nan)
+        known_profit = np.where(
+            has_known, known_revenue - known_cost_sum, np.nan
+        )
 
-        overall_profit_growth = _safe_overall_growth(profits)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            record_coverage_pct = np.where(
+                total_records > 0,
+                (known_cost_records / total_records) * 100.0,
+                0.0,
+            )
+            revenue_coverage_pct = np.where(
+                revenues != 0.0,
+                (known_revenue / revenues) * 100.0,
+                0.0,
+            )
+
+        is_partial_cost_period = (total_records > 0) & (
+            known_cost_records < total_records
+        )
+        comparable = (
+            (~is_partial_cost_period)
+            & (known_cost_records > 0)
+            & np.isfinite(known_profit)
+        )
+
+        profit_growth = np.full(len(grouped), np.nan, dtype=np.float64)
+        if len(grouped) >= 2:
+            prev_p = known_profit[:-1]
+            curr_p = known_profit[1:]
+            pair_comparable = comparable[:-1] & comparable[1:] & (prev_p != 0.0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                profit_growth[1:] = np.where(
+                    pair_comparable,
+                    ((curr_p - prev_p) / np.abs(prev_p)) * 100.0,
+                    np.nan,
+                )
+
+            if (
+                bool(comparable[0])
+                and bool(comparable[-1])
+                and float(known_profit[0]) != 0.0
+            ):
+                overall_profit_growth = float(
+                    (
+                        (float(known_profit[-1]) - float(known_profit[0]))
+                        / abs(float(known_profit[0]))
+                    )
+                    * 100.0
+                )
+
         avg_profit_growth = _safe_nanmean(profit_growth)
+        has_partial_cost_periods = bool(is_partial_cost_period.any())
+        if has_partial_cost_periods:
+            partial_count = int(is_partial_cost_period.sum())
+            period_cost_warning = (
+                f"WARNING: {partial_count} period(s) have partial or missing "
+                "cost data. Period profit reflects known-cost records only, "
+                "and profit growth is omitted for non-comparable periods."
+            )
+
+        summary["known_revenue"] = known_revenue
+        summary["known_cost"] = known_cost
+        summary["known_profit"] = known_profit
+        summary["known_cost_records"] = known_cost_records
+        summary["record_coverage_pct"] = record_coverage_pct
+        summary["revenue_coverage_pct"] = revenue_coverage_pct
+        summary["is_partial_cost_period"] = is_partial_cost_period
+        summary["cost"] = known_cost
+        summary["net_profit"] = known_profit
+        summary["profit_growth_pct"] = profit_growth
 
     return {
         "frequency": freq,
+        "resolved_frequency": period_code,
         "periods_count": len(summary),
         "overall_revenue_growth_pct": _safe_overall_growth(revenues),
         "average_period_revenue_growth_pct": _safe_nanmean(revenue_growth),
+        "geometric_mean_period_growth_pct": _safe_geometric_mean_period_growth(
+            revenues
+        ),
         "overall_profit_growth_pct": overall_profit_growth,
         "average_period_profit_growth_pct": avg_profit_growth,
+        "has_partial_cost_periods": has_partial_cost_periods,
+        "period_cost_warning": period_cost_warning,
+        "excluded_invalid_date_rows": excluded_invalid_date_rows,
+        "excluded_revenue": excluded_revenue,
         "period_summary": summary,
     }

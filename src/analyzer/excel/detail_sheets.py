@@ -38,7 +38,8 @@ from analyzer.excel.styles import (
 )
 
 DETAIL_CHART_WIDTH_CM = 15.5
-DETAIL_CHART_HEIGHT_CM = 8.5
+DETAIL_CHART_HEIGHT_CM = 7.6
+PRODUCT_PROFIT_CHART_WIDTH_CM = 18.5
 
 
 def _write_empty_placeholder(
@@ -46,10 +47,15 @@ def _write_empty_placeholder(
     title: str,
     subtitle: str,
     sheet_name: str,
+    *,
+    max_col: int = 5,
 ) -> TableBounds:
     """Render a clean styled placeholder when an optional breakdown is empty."""
-    row = create_sheet_header(sheet, title=title, subtitle=subtitle, max_col=5)
-    sheet.merge_cells(f"A{row}:E{row + 1}")
+    end_letter = get_column_letter(max_col)
+    row = create_sheet_header(
+        sheet, title=title, subtitle=subtitle, max_col=max_col
+    )
+    sheet.merge_cells(f"A{row}:{end_letter}{row + 1}")
     cell = sheet.cell(
         row=row,
         column=1,
@@ -60,7 +66,7 @@ def _write_empty_placeholder(
     cell.alignment = Alignment(horizontal="center", vertical="center")
     border = thin_border()
     for r in (row, row + 1):
-        for c in range(1, 6):
+        for c in range(1, max_col + 1):
             sheet.cell(row=r, column=c).border = border
     sheet.row_dimensions[row].height = 24
     sheet.row_dimensions[row + 1].height = 20
@@ -80,27 +86,54 @@ def _write_mini_summary_strip(
     sheet: Worksheet,
     row: int,
     items: list[tuple[str, float | int, str]],
+    *,
+    max_col: int,
 ) -> int:
-    """Render a compact 3-item summary strip above a detail table."""
+    """Render a compact 2-row summary strip aligned strictly to ``1..max_col``."""
     border = thin_border()
-    for idx, (label, value, num_fmt) in enumerate(items):
-        col = idx * 2 + 1
-        lbl = sheet.cell(row=row, column=col, value=label)
-        lbl.font = Font(name=FONT_FAMILY, size=9, bold=True, color=TEXT_MUTED)
-        lbl.fill = PatternFill("solid", fgColor=ZEBRA_ALT)
-        lbl.alignment = Alignment(horizontal="left", vertical="center")
-        lbl.border = border
+    count = len(items)
+    base_span = max_col // count
+    extra_cols = max_col % count
 
-        val = sheet.cell(row=row, column=col + 1, value=value)
-        val.font = Font(name=FONT_FAMILY, size=10, bold=True, color=TEXT_DARK)
+    col = 1
+    for idx, (label, value, num_fmt) in enumerate(items):
+        span = base_span + (1 if idx >= count - extra_cols else 0)
+        end_col = col + span - 1
+        if end_col > col:
+            sheet.merge_cells(
+                start_row=row,
+                start_column=col,
+                end_row=row,
+                end_column=end_col,
+            )
+            sheet.merge_cells(
+                start_row=row + 1,
+                start_column=col,
+                end_row=row + 1,
+                end_column=end_col,
+            )
+
+        lbl = sheet.cell(row=row, column=col, value=label.upper())
+        lbl.font = Font(name=FONT_FAMILY, size=8, bold=True, color=TEXT_MUTED)
+        lbl.fill = PatternFill("solid", fgColor=ZEBRA_ALT)
+        lbl.alignment = Alignment(horizontal="center", vertical="center")
+
+        val = sheet.cell(row=row + 1, column=col, value=value)
+        val.font = Font(name=FONT_FAMILY, size=11, bold=True, color=TEXT_DARK)
         val.fill = PatternFill("solid", fgColor=CARD_BG)
         val.alignment = Alignment(horizontal="center", vertical="center")
         val.number_format = num_fmt
-        val.border = border
 
-    sheet.row_dimensions[row].height = 22
-    sheet.row_dimensions[row + 1].height = 10
-    return row + 2
+        for r in (row, row + 1):
+            for c in range(col, end_col + 1):
+                sheet.cell(row=r, column=c).border = border
+
+        col = end_col + 1
+
+    sheet.row_dimensions[row].height = 16
+    sheet.row_dimensions[row + 1].height = 20
+    sheet.row_dimensions[row + 2].height = 8
+    return row + 3
 
 
 def _add_single_series_bar_chart(
@@ -136,6 +169,9 @@ def _add_single_series_bar_chart(
     chart.y_axis.txPr = chart_rich_text(900)
     chart.x_axis.delete = False
     chart.y_axis.delete = False
+    if chart_type == "bar":
+        chart.x_axis.scaling.orientation = "maxMin"
+        chart.y_axis.crosses = "max"
 
     chart.y_axis.number_format = value_num_fmt
     chart.y_axis.scaling.min = 0
@@ -202,7 +238,7 @@ def _add_revenue_vs_profit_chart(
         size=1300,
         color=PRIMARY_NAVY,
     )
-    chart.width = DETAIL_CHART_WIDTH_CM
+    chart.width = PRODUCT_PROFIT_CHART_WIDTH_CM
     chart.height = DETAIL_CHART_HEIGHT_CM
     chart.gapWidth = 60
 
@@ -292,11 +328,21 @@ def build_by_product_sheet(
     total_qty = float(sorted_df["total_quantity_sold"].sum())
     curr_fmt = currency_format(currency_symbol)
 
+    rev_header = currency_header("Total Revenue", currency_symbol)
+    headers = [
+        "Product",
+        "Quantity Sold",
+        rev_header,
+        "Revenue Share %",
+        "ABC Class",
+    ]
+    table_cols = len(headers)
+
     row = create_sheet_header(
         sheet,
         title="SALES PERFORMANCE BY PRODUCT",
         subtitle=subtitle,
-        max_col=6,
+        max_col=table_cols,
     )
     row = _write_mini_summary_strip(
         sheet,
@@ -306,16 +352,8 @@ def build_by_product_sheet(
             ("Total Quantity", total_qty, INTEGER_FORMAT),
             ("Total Revenue", total_revenue, curr_fmt),
         ],
+        max_col=table_cols,
     )
-
-    rev_header = currency_header("Total Revenue", currency_symbol)
-    headers = [
-        "Product",
-        "Quantity Sold",
-        rev_header,
-        "Revenue Share %",
-        "ABC Class",
-    ]
     header_row = row
     col_map = {h: idx for idx, h in enumerate(headers, start=1)}
     for col_idx, header in enumerate(headers, start=1):
@@ -417,6 +455,7 @@ def build_by_region_sheet(
             title="SALES PERFORMANCE BY REGION",
             subtitle=subtitle,
             sheet_name=sheet_name,
+            max_col=4,
         )
 
     sorted_df = df.sort_values("total_revenue", ascending=False)
@@ -424,11 +463,15 @@ def build_by_region_sheet(
     total_qty = float(sorted_df["total_quantity_sold"].sum())
     curr_fmt = currency_format(currency_symbol)
 
+    rev_header = currency_header("Total Revenue", currency_symbol)
+    headers = ["Region", "Quantity Sold", rev_header, "Revenue Share %"]
+    table_cols = len(headers)
+
     row = create_sheet_header(
         sheet,
         title="SALES PERFORMANCE BY REGION",
         subtitle=subtitle,
-        max_col=6,
+        max_col=table_cols,
     )
     row = _write_mini_summary_strip(
         sheet,
@@ -438,10 +481,8 @@ def build_by_region_sheet(
             ("Total Quantity", total_qty, INTEGER_FORMAT),
             ("Total Revenue", total_revenue, curr_fmt),
         ],
+        max_col=table_cols,
     )
-
-    rev_header = currency_header("Total Revenue", currency_symbol)
-    headers = ["Region", "Quantity Sold", rev_header, "Revenue Share %"]
     header_row = row
     col_map = {h: idx for idx, h in enumerate(headers, start=1)}
     for col_idx, header in enumerate(headers, start=1):
@@ -530,11 +571,21 @@ def build_by_payment_method_sheet(
     )
     curr_fmt = currency_format(currency_symbol)
 
+    rev_header = currency_header("Total Revenue", currency_symbol)
+    headers = [
+        "Payment Method",
+        "Quantity Sold",
+        rev_header,
+        "Total Orders",
+        "Revenue Share %",
+    ]
+    table_cols = len(headers)
+
     row = create_sheet_header(
         sheet,
         title="SALES BY PAYMENT METHOD",
         subtitle=subtitle,
-        max_col=6,
+        max_col=table_cols,
     )
     row = _write_mini_summary_strip(
         sheet,
@@ -544,16 +595,8 @@ def build_by_payment_method_sheet(
             ("Total Orders", total_orders, INTEGER_FORMAT),
             ("Total Revenue", total_revenue, curr_fmt),
         ],
+        max_col=table_cols,
     )
-
-    rev_header = currency_header("Total Revenue", currency_symbol)
-    headers = [
-        "Payment Method",
-        "Quantity Sold",
-        rev_header,
-        "Total Orders",
-        "Revenue Share %",
-    ]
     header_row = row
     col_map = {h: idx for idx, h in enumerate(headers, start=1)}
     for col_idx, header in enumerate(headers, start=1):

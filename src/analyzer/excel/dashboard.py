@@ -39,8 +39,35 @@ from analyzer.excel.styles import (
     thin_border,
 )
 
-DASHBOARD_CHART_WIDTH_CM = 14.5
+DASHBOARD_CHART_WIDTH_CM = 15.2
 DASHBOARD_CHART_HEIGHT_CM = 8.0
+
+
+def _nice_axis_scale(max_val: float) -> tuple[float, float] | None:
+    """Compute a clean (axis_max, major_unit) with ~18% top headroom for data labels."""
+    if not math.isfinite(max_val) or max_val <= 0:
+        return None
+    target_max = max_val * 1.18
+    raw_step = target_max / 5.0
+    magnitude = 10.0 ** math.floor(math.log10(raw_step))
+    residual = raw_step / magnitude
+    if residual <= 1.0:
+        nice_mult = 1.0
+    elif residual <= 2.0:
+        nice_mult = 2.0
+    elif residual <= 2.5:
+        nice_mult = 2.5
+    elif residual <= 3.0:
+        nice_mult = 3.0
+    elif residual <= 5.0:
+        nice_mult = 5.0
+    else:
+        nice_mult = 10.0
+    step = nice_mult * magnitude
+    if max_val >= 3 and max_val == math.floor(max_val) and step < 1.0:
+        step = 1.0
+    axis_max = math.ceil(target_max / step) * step
+    return axis_max, step
 
 
 def _build_executive_insights(
@@ -248,6 +275,19 @@ def build_summary_dashboard(
 
         chart.y_axis.number_format = AXIS_NUMBER_FORMAT
         chart.y_axis.scaling.min = 0
+        numeric_vals = [
+            float(v)
+            for r in range(bounds.start_row, bounds.end_row + 1)
+            if isinstance(
+                (v := source_sheet.cell(row=r, column=data_col).value),
+                (int, float),
+            )
+            and not isinstance(v, bool)
+        ]
+        if numeric_vals:
+            scale = _nice_axis_scale(max(numeric_vals))
+            if scale is not None:
+                chart.y_axis.scaling.max, chart.y_axis.majorUnit = scale
         chart.y_axis.majorGridlines.spPr = GraphicalProperties(
             ln=LineProperties(solidFill=GRID_GRAY)
         )
@@ -279,7 +319,7 @@ def build_summary_dashboard(
         labels.showPercent = False
         labels.position = "outEnd"
         labels.numFmt = AXIS_NUMBER_FORMAT
-        labels.txPr = chart_rich_text(900, bold=True)
+        labels.txPr = chart_rich_text(850, bold=True)
         series.dLbls = labels
 
         sheet.add_chart(chart, anchor)
@@ -400,9 +440,9 @@ def build_summary_dashboard(
         sheet.row_dimensions[footer_row].height = max(20, max_lines * 14 + 6)
         footer_row += 1
 
-    # Fixed 12-column dashboard grid (width 13 each => 6 cols per chart, <= 45).
+    # Fixed 12-column dashboard grid (width 14 each => 6 cols per chart, <= 45).
     for col_idx in range(1, 13):
-        sheet.column_dimensions[get_column_letter(col_idx)].width = 13
+        sheet.column_dimensions[get_column_letter(col_idx)].width = 14
 
     configure_print_layout(
         sheet, freeze_cell="A4", landscape=True, fit_to_height=1

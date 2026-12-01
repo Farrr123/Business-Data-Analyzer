@@ -227,7 +227,7 @@ def build_financial_kpis_sheet(
     row += 2
 
     # Section 1: Structured Financial Overview table.
-    style_section_header(sheet, row, "SECTION 1 — FINANCIAL OVERVIEW", max_col=4)
+    style_section_header(sheet, row, "SECTION 1 — FINANCIAL OVERVIEW", max_col=2)
     row += 1
 
     sheet.cell(row=row, column=1, value="Metric")

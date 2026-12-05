@@ -3,3 +3,6 @@ numpy
 matplotlib
 openpyxl
 python-calamine
+
+# Desktop GUI (optional for headless CLI/Web use; see [project.optional-dependencies] gui)
+PySide6>=6.7

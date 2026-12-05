@@ -13,6 +13,7 @@ def test_analyzer_package_imports_and_public_exports():
         "clean_data",
         "analyze_sales",
         "export_to_excel",
+        "__version__",
     }
 
     assert set(analyzer.__all__) == expected_exports

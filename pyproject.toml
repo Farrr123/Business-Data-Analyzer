@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "business-data-analyzer"
-version = "0.1.0"
+version = "1.0.0"
 description = "A Python tool for sales data quality checks and analysis"
 requires-python = ">=3.12"
 dependencies = [
@@ -16,10 +16,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gui = [
+    "PySide6>=6.7",
+]
 dev = [
     "pytest",
     "ruff",
 ]
+
+[project.scripts]
+business-data-analyzer = "analyzer.cli:console_main"
+
+[project.gui-scripts]
+business-data-analyzer-gui = "analyzer.ui.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

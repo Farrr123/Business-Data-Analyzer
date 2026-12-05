@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -19,7 +21,7 @@ def test_file_not_found():
 
 def test_unsupported_format(tmp_path):
     file_path = tmp_path / "data.txt"
-    file_path.write_text("test")
+    file_path.write_text("test", encoding="utf-8")
 
     with pytest.raises(ValueError):
         load_data(file_path)
@@ -61,7 +63,7 @@ def test_corrupted_excel_file(tmp_path):
 
 
 def test_load_xls():
-    file_path = __file__.replace("test_loader.py", "fixtures/sample.xls")
+    file_path = Path(__file__).resolve().parent / "fixtures" / "sample.xls"
 
     df = load_data(file_path)
 

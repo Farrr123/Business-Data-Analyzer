@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Quick inspection script for the default raw sales dataset."""
 
-import pandas as pd
+import sys
+from pathlib import Path
 
-from analyzer.config import DEFAULT_DATA_FILE
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-df = pd.read_csv(DEFAULT_DATA_FILE)
+import pandas as pd  # noqa: E402
+
+from analyzer.config import DEFAULT_DATA_FILE  # noqa: E402
+
+df = pd.read_csv(DEFAULT_DATA_FILE, encoding="utf-8-sig")
 
 print("===== FIRST 5 ROWS =====")
 print(df.head())
@@ -24,5 +31,3 @@ df.info()
 
 print("===== STATISTICAL SUMMARY =====")
 print(df.describe())
-# df.describe(include="object") -> For categorical columns
-# df.describe(include="all") -> For all columns

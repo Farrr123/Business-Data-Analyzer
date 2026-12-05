@@ -14,8 +14,19 @@ DEFAULT_DPI = 150
 
 
 def find_libreoffice_binary() -> str | None:
-    """Locate soffice or libreoffice on PATH."""
-    return shutil.which("soffice") or shutil.which("libreoffice")
+    """Locate soffice or libreoffice on PATH or standard OS install locations."""
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    if found:
+        return found
+    candidates = (
+        Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+        Path("C:/Program Files/LibreOffice/program/soffice.exe"),
+        Path("C:/Program Files (x86)/LibreOffice/program/soffice.exe"),
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def find_pdftoppm_binary() -> str | None:
@@ -81,6 +92,8 @@ def render_excel_preview(
             lo_cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if lo_proc.returncode != 0 or not pdf_path.is_file():
@@ -103,6 +116,8 @@ def render_excel_preview(
         ppm_cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if ppm_proc.returncode != 0:
